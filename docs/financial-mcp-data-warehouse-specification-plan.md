@@ -120,6 +120,7 @@ A containerized, multi-source financial data warehouse and analytics platform bu
 * **Goal:** Create Alembic migrations for `raw` and `audit` schemas. Build `BaseSource`, the `SourceRegistry`, and the Docker-based ephemeral container runner (`orchestrator.py`) with Postgres advisory locking and DAG event chaining.
 * **Exit Criteria:** Triggering `POST /api/v1/sources/coingecko/trigger` spawns a temporary Docker container, fetches live data into `raw.coingecko_market_chart`, logs the run in `audit.job_runs`, and self-destructs.
 
+### Phase 2: dbt Staging, Intermediate & Mart Models
 
 * **Goal:** Implement source-isolated staging models (`stg_coingecko__*`, `stg_yahoo__*`), shared macros, cross-source intermediate entity resolution (`int__unified_asset_prices`), and indexed mart models (`dim_assets`, `fct_daily_prices`, `aggr_financial_daily_pnl`, `obt_agent_market_summary`).
 * **Exit Criteria:** Completing a raw ingestion job automatically triggers an ephemeral `dbt build` container that populates `mart.*` tables and passes `dbt test` (uniqueness, not-null, referential integrity).

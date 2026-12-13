@@ -49,3 +49,7 @@ next-env.d.ts
 logs/
 pgdata/
 tmp/
+
+# Trinary workflow records (only backlog is shared)
+/trinary-workspace/*
+!/trinary-workspace/backlog/
