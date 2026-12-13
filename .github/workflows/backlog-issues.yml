@@ -1,0 +1,62 @@
+# One-way sync: trinary-workspace/backlog/BL-*.md -> GitHub Issues.
+# Pull requests get a read-only preview in the job summary; pushes to main apply it.
+name: Backlog → Issues
+
+on:
+  pull_request:
+    paths:
+      - "trinary-workspace/backlog/**"
+      - ".github/scripts/*backlog_issues.py"
+      - ".github/workflows/backlog-issues.yml"
+  push:
+    branches: [main]
+    paths:
+      - "trinary-workspace/backlog/**"
+      - ".github/scripts/*backlog_issues.py"
+      - ".github/workflows/backlog-issues.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backlog-issues-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Test sync script
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Validate backlog and preview issue changes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/sync_backlog_issues.py --dry-run >> "$GITHUB_STEP_SUMMARY"
+
+  sync:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Sync backlog to issues
+        shell: bash  # bash -eo pipefail, so a failed sync is not masked by tee
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/sync_backlog_issues.py --apply | tee -a "$GITHUB_STEP_SUMMARY"
