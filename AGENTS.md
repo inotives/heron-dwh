@@ -117,6 +117,7 @@ Treat any secret that reached git history, a log, an issue, or a CI log as compr
 - Follow the Security guardrails above for every change.
 - Change database schema only through Alembic migrations (`auth`, `config`, `audit`, `raw`) or dbt models (`staging`, `intermediate`, `mart`). Change roles and role attributes only through `init-roles.sql` plus `bootstrap-roles.sh` (D19). Never alter tables, roles, or grants by hand.
 - Never weaken a database role's grants or an application role's permissions to make a test pass.
+- Changes reach `main` only through a pull request that passes the required checks and is squash-merged. Work on a branch, never commit to or push `main` directly, and never force-push or delete it. The repository rulesets let the admin bypass the pull request rule, and agents act with the user's credentials; use that bypass only when the user explicitly asks for it in the current conversation. Do not change or disable the rulesets without the user's approval.
 
 ## Coding guidelines
 
