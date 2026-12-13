@@ -14,7 +14,7 @@
 
 <p align="center">
   <img alt="Warehouse: PostgreSQL 17 + dbt" src="https://img.shields.io/badge/warehouse-PostgreSQL%2017%20%2B%20dbt-white?style=for-the-badge&labelColor=000000">
-  <img alt="Backend: Python 3.13 + FastMCP" src="https://img.shields.io/badge/backend-Python%203.13%20%2B%20FastMCP-white?style=for-the-badge&labelColor=000000">
+  <img alt="Backend: Python 3.14 + FastMCP" src="https://img.shields.io/badge/backend-Python%203.14%20%2B%20FastMCP-white?style=for-the-badge&labelColor=000000">
   <img alt="Frontend: Next.js + D3.js" src="https://img.shields.io/badge/frontend-Next.js%20%2B%20D3.js-white?style=for-the-badge&labelColor=000000">
 </p>
 
@@ -54,6 +54,86 @@ heron-dwh/
 ├── frontend/           # TypeScript (pnpm) Next.js + Tailwind + Shadcn + D3.js
 └── docker-compose.yml  # Persistent stack: db, docker-proxy, backend, frontend
 ```
+
+## Development
+
+### Prerequisites
+
+- Docker Engine 28 or newer with the Docker Compose plugin (`docker compose`). The internal `docker` and `data` networks use the bridge option `com.docker.network.bridge.gateway_mode_ipv4: isolated` (D18). Older engines may ignore it silently. The isolation is verified on OrbStack only; run the integration suite (below) to confirm it on your host.
+- [uv](https://docs.astral.sh/uv/) for the backend. `uv sync` installs Python 3.14 from `backend/.python-version`.
+- Node 24 and pnpm. `corepack enable` installs the pnpm version pinned in `frontend/package.json` (`packageManager`).
+
+### Run the stack
+
+```sh
+cp .env.example .env    # then replace every change-me value
+docker compose up -d --build
+```
+
+`migrate` runs `alembic upgrade head` once and exits; `backend` and `frontend` start after it.
+
+- Backend health: <http://127.0.0.1:8000/api/v1/health>
+- Frontend: <http://127.0.0.1:3000>
+
+Stop the stack with `docker compose down`. `docker compose down -v` also deletes the database volume (`pgdata`).
+
+### dbt
+
+```sh
+docker compose --profile tools run --rm dbt dbt debug
+```
+
+The `dbt` tools service runs as `dbt_transformer` on the `data` network only. `migrate` and `dbt` reuse the `heron-backend:latest` image and never pull it. Build it first (`docker compose build backend`, or `up --build`) before a standalone `docker compose run --rm migrate` or `docker compose --profile tools run --rm dbt ...`.
+
+### Database access from the host (optional)
+
+`db` has no host port by default. To publish it on `127.0.0.1:5432`:
+
+```sh
+cp docker-compose.override.example.yml docker-compose.override.yml
+docker compose up -d
+```
+
+The override attaches `db` to an extra bridge network, `heron_db_host` (dev only). To stop using it, either run `docker compose down` while the copy still exists, or delete the copy, run `docker compose up -d --force-recreate db`, and then `docker network rm heron_db_host`. `docker compose down --remove-orphans` does not remove the network.
+
+### Maintenance
+
+- **Failed first init:** Postgres runs the init scripts only on an empty volume, and a partial `pgdata` skips them on restart. Fix the cause, then run `docker compose down -v` (deletes `pgdata`) and `docker compose up -d`.
+- **Role password rotation** (the five role passwords): edit `.env`, then run:
+
+  ```sh
+  docker compose up -d --force-recreate db
+  docker compose exec db /opt/heron/postgres/bootstrap-roles.sh
+  ```
+
+  Then recreate the services that use the changed passwords, for example `docker compose up -d --force-recreate backend`. `POSTGRES_PASSWORD` is applied only at first init; changing it later in `.env` has no effect.
+- **Network option changes** (for example, a stack created before the isolated gateway mode): run `docker compose down` (without `-v`, so `pgdata` stays), then `docker compose up -d`. A plain `up` is not enough: Compose v5.5 recreates the changed networks, but reattaches the running `db` without its `db` service alias, so `migrate` fails with a name resolution error.
+
+### Checks
+
+Backend, from `backend/`:
+
+```sh
+uv sync
+uv run ruff check
+uv run ruff format --check
+uv run pytest                   # unit tests only
+uv run pytest -m integration    # Docker integration suite
+```
+
+The integration suite needs Docker. It builds `heron-backend:latest`, runs in the disposable Compose project `heron-test` with fake passwords, and always removes that project with `down -v`. It never reads `.env` and never touches the `heron` project. `HERON_TEST_PROJECT` can rename the project, but only to `heron-test` or `heron-test-*`. The internet check needs outbound access; offline, it is skipped with a reason.
+
+Frontend, from `frontend/`:
+
+```sh
+pnpm install
+pnpm lint
+pnpm exec tsc --noEmit
+pnpm build
+INTERNAL_API_URL=http://127.0.0.1:8000 pnpm dev    # optional dev server on the host
+```
+
+[CI](.github/workflows/ci.yml) runs these checks (without the integration suite) and `dbt parse` with fake connection values on every pull request and push to `main`.
 
 ## Documentation
 

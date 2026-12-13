@@ -20,6 +20,8 @@ Compose creates a network only when a service joins it. No persistent service jo
 
 - Phase 0, T-0005 reviewer handoff 1 (local workflow record).
 
+- T-0007 found that after a network option change, a plain `docker compose up -d` (Compose v5.5) recreates the network but reattaches `db` without its service alias, so `migrate` fails with a DNS error. Any Phase 2 network change must document `docker compose down` (without `-v`), then `up`. This corrects a T-0006 review note.
+
 ## Discussion
 
 - None yet.
