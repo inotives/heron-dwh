@@ -1,0 +1,26 @@
+# Optional local override: publish db on the host for psql or a SQL client.
+#
+# Copy to the git-ignored docker-compose.override.yml to use it:
+#   cp docker-compose.override.example.yml docker-compose.override.yml
+# Compose merges docker-compose.override.yml automatically.
+#
+# A container only on an internal network cannot publish a port, so this
+# attaches db to an extra non-internal bridge network (dev only; deviates
+# from D18 on purpose). The port binds to localhost only.
+#
+# To stop using it, either run `docker compose down` while the copy still
+# exists (this also removes heron_db_host), or delete the copy and run
+# `docker network rm heron_db_host` after the stack is down or db is
+# recreated. `docker compose down --remove-orphans` does not remove it.
+
+services:
+  db:
+    networks:
+      - data
+      - db_host
+    ports:
+      - "127.0.0.1:5432:5432"
+
+networks:
+  db_host:
+    driver: bridge

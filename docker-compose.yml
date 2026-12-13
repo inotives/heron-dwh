@@ -1,0 +1,185 @@
+# heron-dwh Phase 0 stack (spec section 3; D7, D10, D15, D18, D19).
+#
+# Usage:
+#   cp .env.example .env            # then replace every change-me value
+#   docker compose up -d --build
+#   docker compose --profile tools run --rm dbt dbt debug
+#
+# Credentials: every service gets only the variables it needs, listed
+# explicitly under `environment:`. No service loads the whole .env. Each
+# password is declared as ${VAR:?...}, so a missing value fails at compose time.
+#
+# Recovery and maintenance:
+#   - Failed first init: the postgres image runs /docker-entrypoint-initdb.d
+#     only on an empty volume, and a partial pgdata skips init on restart.
+#     Fix the cause, then run `docker compose down -v` (this deletes pgdata)
+#     and `docker compose up -d` again.
+#   - Role password rotation (the five role passwords): edit .env, recreate
+#     db so it sees the new values (`docker compose up -d --force-recreate db`),
+#     then apply them with
+#     `docker compose exec db /opt/heron/postgres/bootstrap-roles.sh`, and
+#     recreate the services that use the changed passwords.
+#   - POSTGRES_PASSWORD is applied only at first init. Changing it later in
+#     .env has no effect; use ALTER ROLE as the superuser, or a fresh volume.
+#
+# Networks (D18) have no fixed names, so project `heron` gets heron_docker,
+# heron_data and heron_edge, and another project (for example heron-test)
+# gets its own copies. egress is declared, but Compose creates a network only
+# when a service joins it, so heron_egress appears once ingestion workers use
+# it (Phase 2). No service sets container_name.
+
+name: heron
+
+services:
+  db:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_DB: ${DB_NAME:-heron}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      # Role passwords, read by bootstrap-roles.sh at first init and on re-run.
+      MIGRATOR_PASSWORD: ${MIGRATOR_PASSWORD:?MIGRATOR_PASSWORD is required}
+      APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD:?APP_WRITER_PASSWORD is required}
+      INGEST_WRITER_PASSWORD: ${INGEST_WRITER_PASSWORD:?INGEST_WRITER_PASSWORD is required}
+      DBT_TRANSFORMER_PASSWORD: ${DBT_TRANSFORMER_PASSWORD:?DBT_TRANSFORMER_PASSWORD is required}
+      MCP_READER_PASSWORD: ${MCP_READER_PASSWORD:?MCP_READER_PASSWORD is required}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres:/opt/heron/postgres:ro
+      - ./docker/postgres/00-init.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # One-shot Alembic run as migrator. Only this service holds MIGRATOR_PASSWORD (D19).
+  # The image is built by the backend service (`up --build` builds it first).
+  migrate:
+    image: heron-backend:latest
+    pull_policy: never
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-heron}
+      MIGRATOR_PASSWORD: ${MIGRATOR_PASSWORD:?MIGRATOR_PASSWORD is required}
+    networks:
+      - data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # Restricted Docker API for the backend orchestrator (D7, D11). Only service
+  # that mounts the Docker socket, read-only, on the internal docker network.
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      NETWORKS: 1
+      POST: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    image: heron-backend:latest
+    # Runs the image default: uvicorn src.main:app --workers 1.
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-heron}
+      APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD:?APP_WRITER_PASSWORD is required}
+      MCP_READER_PASSWORD: ${MCP_READER_PASSWORD:?MCP_READER_PASSWORD is required}
+      DOCKER_HOST: tcp://docker-proxy:2375
+    networks:
+      - data
+      - docker
+      - edge
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      docker-proxy:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=8).status == 200 else 1)"
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    image: heron-frontend:latest
+    # Server-side only (D20). The image sets HOSTNAME=0.0.0.0; do not override it.
+    environment:
+      INTERNAL_API_URL: http://backend:8000
+    networks:
+      - edge
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      backend:
+        condition: service_started
+    restart: unless-stopped
+
+  # dbt in dev, as dbt_transformer only, on the data network only (D17, D18):
+  #   docker compose --profile tools run --rm dbt dbt debug
+  dbt:
+    profiles: ["tools"]
+    image: heron-backend:latest
+    pull_policy: never
+    working_dir: /app
+    command: ["dbt", "debug"]
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-heron}
+      DBT_TRANSFORMER_PASSWORD: ${DBT_TRANSFORMER_PASSWORD:?DBT_TRANSFORMER_PASSWORD is required}
+      DBT_PROFILES_DIR: /app
+      DBT_TARGET_PATH: /tmp/dbt/target
+      DBT_LOG_PATH: /tmp/dbt/logs
+    networks:
+      - data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+networks:
+  # backend <-> docker-proxy only.
+  docker:
+    internal: true
+  # db, backend, migrate and all workers.
+  data:
+    internal: true
+  # Internet egress for ingestion workers only (Phase 2). Declared only:
+  # Compose creates it when a service joins it, and no Phase 0 service does.
+  egress: {}
+  # Published ports: backend and frontend.
+  edge: {}
+
+volumes:
+  pgdata:
