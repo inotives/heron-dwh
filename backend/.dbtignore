@@ -1,0 +1,4 @@
+# Spec 7.1 keeps ingestion and router Python code inside the dbt model paths
+# (src/sources, src/domains). dbt-postgres cannot run Python models, so dbt
+# ignores every .py file.
+*.py

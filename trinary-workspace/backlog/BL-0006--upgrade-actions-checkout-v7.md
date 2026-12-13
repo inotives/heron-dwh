@@ -1,0 +1,33 @@
+---
+id: BL-0006
+title: Refresh GitHub Actions pins (checkout v7, SHA pins, pnpm/setup)
+type: idea
+status: open
+created_at: 2026-12-13T12:24:00Z
+source: T-0007 worker handoff 1
+promoted_to: null
+---
+
+# BL-0006: Refresh GitHub Actions pins (checkout v7, SHA pins, pnpm/setup)
+
+## Description
+
+`actions/checkout` v7 is the latest major. `ci.yml`, `secret-scan.yml` and `backlog-issues.yml` still use `@v6`. Upgrade them together in one change, and keep `persist-credentials: false` where it is set.
+
+Also from the T-0007 review:
+
+- Consider SHA-pinning third-party actions (`astral-sh/setup-uv`, pnpm) with version comments. `setup-uv` publishes no floating major tags.
+- `pnpm/action-setup` points to its successor `pnpm/setup`, which has renamed inputs.
+- The spec still says "Python 3.13+" at lines 11 and 259; the project uses 3.14.
+
+## Context and evidence
+
+- Phase 0, T-0007 worker handoff 1 and reviewer handoff 1 (local workflow records).
+
+## Discussion
+
+- None yet.
+
+## Open questions
+
+- Does any v7 input or default change affect the gitleaks scan, which needs full history?

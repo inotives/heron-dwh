@@ -1,0 +1,18 @@
+# dbt connection profile (spec 5.1, 5.2; D15, D17).
+# Every connection value comes from the environment. Never put a literal
+# credential here. dbt runs only as dbt_transformer, which owns staging,
+# intermediate and mart and cannot create schemas.
+heron:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('DB_HOST') }}"
+      port: "{{ env_var('DB_PORT') | as_number }}"
+      dbname: "{{ env_var('DB_NAME') }}"
+      user: dbt_transformer
+      password: "{{ env_var('DBT_TRANSFORMER_PASSWORD') }}"
+      # Fallback schema for any node without a custom schema. Matches the
+      # project-level model default in dbt_project.yml.
+      schema: intermediate
+      threads: 4

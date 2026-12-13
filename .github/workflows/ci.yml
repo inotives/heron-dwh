@@ -1,0 +1,81 @@
+# Lean CI (IP-0001 decision 4): lint, unit tests, dbt parse and the frontend
+# build. The Docker-based integration tests (pytest -m integration) run
+# locally until Phase 5. No job uses secrets; dbt parse gets obviously fake
+# connection values and never connects to a database.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          working-directory: backend
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Ruff check
+        run: uv run ruff check
+      - name: Ruff format check
+        run: uv run ruff format --check
+      - name: Unit tests
+        run: uv run pytest
+      - name: dbt parse
+        env:
+          DB_HOST: localhost
+          DB_PORT: "5432"
+          DB_NAME: heron
+          DBT_TRANSFORMER_PASSWORD: test-secret-not-real
+          DBT_PROFILES_DIR: .
+          DBT_TARGET_PATH: ${{ runner.temp }}/dbt/target
+          DBT_LOG_PATH: ${{ runner.temp }}/dbt/logs
+        run: uv run dbt parse
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # Installs the pnpm version pinned in packageManager.
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: ESLint
+        run: pnpm lint
+      - name: Type check
+        run: pnpm exec tsc --noEmit
+      - name: Build
+        run: pnpm build

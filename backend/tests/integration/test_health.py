@@ -1,0 +1,68 @@
+"""GET /api/v1/health against the real test database (Phase 0 exit criteria).
+
+The app runs in-process with its real lifespan and both real engines. For the
+503 case, one pool is pointed at a closed localhost port.
+"""
+
+import socket
+
+import httpx
+import pytest
+
+from src.core.config import APP_WRITER_ROLE, MCP_READER_ROLE, load_settings
+from src.core.db import _create_engine
+from src.main import app, lifespan
+from tests.integration.conftest import DB_NAME, ComposeStack
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def backend_env(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DB_HOST", stack.host)
+    monkeypatch.setenv("DB_PORT", str(stack.port))
+    monkeypatch.setenv("DB_NAME", DB_NAME)
+    monkeypatch.setenv("APP_WRITER_PASSWORD", stack.passwords["app_writer"])
+    monkeypatch.setenv("MCP_READER_PASSWORD", stack.passwords["mcp_reader"])
+    monkeypatch.delenv("MIGRATOR_PASSWORD", raising=False)
+
+
+def _closed_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+async def test_health_ok_against_test_database(backend_env) -> None:
+    async with lifespan(app), _client() as client:
+        response = await client.get("/api/v1/health")
+        details = await client.get("/api/v1/health/details")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert details.status_code == 200
+    assert {name: pool["ok"] for name, pool in details.json()["pools"].items()} == {
+        APP_WRITER_ROLE: True,
+        MCP_READER_ROLE: True,
+    }
+
+
+@pytest.mark.parametrize("broken_role", [APP_WRITER_ROLE, MCP_READER_ROLE])
+async def test_health_degraded_when_one_pool_unreachable(backend_env, broken_role: str) -> None:
+    unreachable = load_settings().model_copy(update={"db_port": _closed_port()})
+    async with lifespan(app), _client() as client:
+        databases = app.state.databases
+        await databases.engines[broken_role].dispose()
+        databases.engines[broken_role] = _create_engine(unreachable, broken_role)
+        response = await client.get("/api/v1/health")
+        details = await client.get("/api/v1/health/details")
+    assert response.status_code == 503
+    assert response.json() == {"status": "degraded"}
+    pools = {name: pool["ok"] for name, pool in details.json()["pools"].items()}
+    assert pools == {
+        APP_WRITER_ROLE: broken_role != APP_WRITER_ROLE,
+        MCP_READER_ROLE: broken_role != MCP_READER_ROLE,
+    }

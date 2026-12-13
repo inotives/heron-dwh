@@ -1,0 +1,17 @@
+# Build context filter for docker/backend.Dockerfile (context: repository root).
+# Allowlist: only backend/ is sent, minus local and generated files.
+*
+!backend/
+backend/.venv/
+backend/**/__pycache__/
+backend/**/*.py[cod]
+backend/.pytest_cache/
+backend/.ruff_cache/
+backend/target/
+backend/dbt_packages/
+backend/logs/
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+backend/tests/

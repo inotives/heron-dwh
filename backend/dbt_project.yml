@@ -1,0 +1,70 @@
+# dbt project for heron-dwh (spec 5.2, 7.1).
+#
+# Layout (spec 7.1):
+#   src/sources/<vendor>/          staging models  -> schema staging
+#   src/shared_dbt/intermediate/   intermediate    -> schema intermediate
+#   src/domains/<domain>/          mart models     -> schema mart
+#   src/shared_dbt/{macros,seeds,snapshots,tests}
+#
+# dbt_transformer cannot create schemas, so every node must build in staging,
+# intermediate or mart: models, seeds and snapshots below, and data tests
+# (including store_failures audit tables) in intermediate.
+# generate_schema_name uses a custom schema as is (trimmed) and raises a compiler
+# error for any other schema. .dbtignore excludes the Python code that
+# spec 7.1 colocates in the model paths.
+#
+# target-path and log-path are not set here. They default to target/ and logs/
+# for local runs. In the read-only image set DBT_TARGET_PATH and DBT_LOG_PATH
+# (for example /tmp/dbt/target and /tmp/dbt/logs).
+
+name: heron
+version: "0.1.0"
+config-version: 2
+profile: heron
+
+model-paths: ["src/sources", "src/domains", "src/shared_dbt/intermediate"]
+macro-paths: ["src/shared_dbt/macros"]
+snapshot-paths: ["src/shared_dbt/snapshots"]
+seed-paths: ["src/shared_dbt/seeds"]
+test-paths: ["src/shared_dbt/tests"]
+analysis-paths: []
+
+clean-targets: ["target", "dbt_packages"]
+
+flags:
+  send_anonymous_usage_stats: false
+
+# dbt builds a model's fqn from its path relative to its model-path root, so
+# the root folder (src/sources, src/domains, src/shared_dbt/intermediate) is
+# not part of it. Layers are therefore mapped by vendor and domain folder
+# name. A folder not listed here falls back to intermediate, which mcp_reader
+# cannot read. Add each new vendor or domain folder below, and do not reuse
+# these names for folders under src/shared_dbt/intermediate.
+models:
+  heron:
+    +schema: intermediate
+    coingecko:
+      +schema: staging
+    yahoo_finance:
+      +schema: staging
+    assets:
+      +schema: mart
+    market_prices:
+      +schema: mart
+
+# Seeds are static reference data, loaded like a source into staging.
+seeds:
+  heron:
+    +schema: staging
+
+# Snapshots follow the mart naming convention snp_ (spec 5.2).
+snapshots:
+  heron:
+    +schema: mart
+
+# Data tests default to the custom schema dbt_test__audit, which
+# dbt_transformer cannot create. Stored failures (store_failures) go to
+# intermediate instead, which mcp_reader cannot read.
+data_tests:
+  heron:
+    +schema: intermediate

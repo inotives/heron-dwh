@@ -1,0 +1,25 @@
+from src.core.config import APP_WRITER_ROLE, MCP_READER_ROLE, Settings
+from src.core.db import build_url
+
+FAKE = "test-secret-not-real"
+
+
+def _settings() -> Settings:
+    return Settings(
+        db_host="db",
+        db_port=5432,
+        db_name="heron",
+        app_writer_password=FAKE + "-writer",
+        mcp_reader_password=FAKE + "-reader",
+    )
+
+
+def test_urls_use_fixed_roles_and_hide_password() -> None:
+    settings = _settings()
+    for role in (APP_WRITER_ROLE, MCP_READER_ROLE):
+        url = build_url(settings, role)
+        assert url.username == role
+        rendered = url.render_as_string(hide_password=True)
+        assert FAKE not in rendered
+        assert FAKE not in str(url)
+        assert FAKE not in repr(url)

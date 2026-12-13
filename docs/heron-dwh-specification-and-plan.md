@@ -106,6 +106,8 @@
 4. **`frontend` (Next.js standalone):** Serves the Tailwind + Shadcn + D3.js application calling the backend only server-side via `INTERNAL_API_URL`; browser requests go to same-origin Next.js routes with an `httpOnly` session cookie (D20).
 5. **`job-worker-<uuid>` (Ephemeral):** Reuses `heron-backend:latest` with command overrides (`ingest` or `dbt build`), optional `DEV_WORKSPACE_PATH` bind-mount in dev, and explicit orchestrator log capture + cleanup.
 
+**Network isolation note (D18 enforcement):** `internal: true` alone does not isolate the internal networks: the engine still forwards between bridges, so a container on `heron_egress` or `heron_edge` can reach `db` or `docker-proxy` by IP address. The internal `heron_docker` and `heron_data` networks therefore also set the bridge option `com.docker.network.bridge.gateway_mode_ipv4: isolated`, which requires Docker Engine 28 or newer. Older engines may ignore the option silently; the integration network test (`pytest -m integration`) confirms the isolation on a given host.
+
 ---
 
 ## 4. Authentication, Authorization & Identity Model

@@ -1,0 +1,66 @@
+# Test-only Compose override for the disposable `heron-test` project (IP-0001
+# decisions 1 and 3). Used only by backend/tests/integration/conftest.py:
+#   docker compose -p heron-test -f docker-compose.yml -f docker/compose.test.yml ...
+# Never use it with the dev project `heron`.
+#
+# Deviations from D18, for the test project only:
+#   - db joins an extra bridge network, db_test, and publishes 5432 on a random
+#     127.0.0.1 port, because a container only on an internal network cannot
+#     publish a port. Tests connect to it over TCP as each role.
+#   - control-probe joins the docker network. It is a positive control that
+#     proves docker-proxy is listening, so the worker-probe negatives cannot pass
+#     on a stopped proxy alone. No worker ever joins docker (D18).
+#
+# The probes are short-lived, profile-gated services from heron-backend:latest
+# (build it first: pull_policy is never). They hold no credentials. Compose
+# creates a network only when a service joins it, so running ingest-probe
+# creates heron-test_egress, and `down -v --profile '*'` removes it.
+
+services:
+  db:
+    networks:
+      - data
+      - db_test
+    ports:
+      - "127.0.0.1::5432"
+
+  # Same networks as a dbt worker (D18): data only.
+  dbt-probe:
+    profiles: ["probes"]
+    image: heron-backend:latest
+    pull_policy: never
+    networks:
+      - data
+    restart: "no"
+
+  # Same networks as an ingestion worker (D18): data and egress.
+  ingest-probe:
+    profiles: ["probes"]
+    image: heron-backend:latest
+    pull_policy: never
+    networks:
+      - data
+      - egress
+    restart: "no"
+
+  # Same network as frontend: edge only.
+  edge-probe:
+    profiles: ["probes"]
+    image: heron-backend:latest
+    pull_policy: never
+    networks:
+      - edge
+    restart: "no"
+
+  # Positive control only (see above). Never a model for a real service.
+  control-probe:
+    profiles: ["probes"]
+    image: heron-backend:latest
+    pull_policy: never
+    networks:
+      - docker
+    restart: "no"
+
+networks:
+  db_test:
+    driver: bridge

@@ -1,0 +1,13 @@
+# Build context filter for docker/frontend.Dockerfile (context: repository root).
+# Allowlist: only frontend/ is sent, minus local and generated files.
+*
+!frontend/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+frontend/*.tsbuildinfo
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
