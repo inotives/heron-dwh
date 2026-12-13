@@ -53,3 +53,6 @@ tmp/
 # Trinary workflow records (only backlog is shared)
 /trinary-workspace/*
 !/trinary-workspace/backlog/
+
+# Local Compose overrides (copy from docker-compose.override.example.yml)
+docker-compose.override.yml
