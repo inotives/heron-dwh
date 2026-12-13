@@ -169,12 +169,21 @@ services:
     restart: "no"
 
 networks:
+  # docker and data are internal and also use the isolated gateway mode
+  # (Docker Engine 28+): the bridge gets no address on the host, so a container
+  # on another network (egress, edge) cannot route to their IP addresses. Without
+  # it, the engine forwards between bridges, and a container on egress or edge
+  # can reach docker-proxy or db by IP address (found by the T-0006 probes).
   # backend <-> docker-proxy only.
   docker:
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
   # db, backend, migrate and all workers.
   data:
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
   # Internet egress for ingestion workers only (Phase 2). Declared only:
   # Compose creates it when a service joins it, and no Phase 0 service does.
   egress: {}

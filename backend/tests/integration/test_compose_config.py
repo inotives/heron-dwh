@@ -1,0 +1,80 @@
+"""Credential placement in the resolved Compose config (D17, D19).
+
+The config is parsed in memory and never printed: assertions compare only
+variable names, so a failure shows names, not values.
+"""
+
+import json
+
+import pytest
+
+from tests.integration.conftest import ROLE_PASSWORD_VARS, ComposeStack
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(scope="module")
+def environments(stack: ComposeStack) -> dict[str, dict[str, str]]:
+    config = json.loads(stack.compose("--profile", "*", "config", "--format", "json").stdout)
+    return {
+        name: {key: str(value) for key, value in (service.get("environment") or {}).items()}
+        for name, service in config["services"].items()
+    }
+
+
+def _names_holding(env: dict[str, str], values: set[str]) -> list[str]:
+    return sorted(key for key, value in env.items() if value in values)
+
+
+def test_dbt_holds_no_migrator_credentials(stack, environments) -> None:
+    env = environments["dbt"]
+    assert sorted(key for key in env if key.startswith("MIGRATOR")) == []
+    assert _names_holding(env, {stack.passwords["migrator"]}) == []
+
+
+def test_backend_holds_no_migrator_credentials(stack, environments) -> None:
+    env = environments["backend"]
+    assert sorted(key for key in env if key.startswith("MIGRATOR")) == []
+    assert _names_holding(env, {stack.passwords["migrator"], stack.superuser_password}) == []
+
+
+def test_backend_holds_only_its_own_role_passwords(stack, environments) -> None:
+    env = environments["backend"]
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == [
+        "APP_WRITER_PASSWORD",
+        "MCP_READER_PASSWORD",
+    ]
+
+
+def test_dbt_holds_only_dbt_transformer_password(stack, environments) -> None:
+    env = environments["dbt"]
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == ["DBT_TRANSFORMER_PASSWORD"]
+    others = {pw for role, pw in stack.passwords.items() if role != "dbt_transformer"}
+    assert _names_holding(env, others | {stack.superuser_password}) == []
+
+
+def test_migrate_holds_no_other_role_password(stack, environments) -> None:
+    env = environments["migrate"]
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == ["MIGRATOR_PASSWORD"]
+    others = {pw for role, pw in stack.passwords.items() if role != "migrator"}
+    assert _names_holding(env, others | {stack.superuser_password}) == []
+
+
+@pytest.mark.parametrize(
+    "service", ["docker-proxy", "frontend", "dbt-probe", "ingest-probe", "edge-probe"]
+)
+def test_service_holds_no_database_password(stack, environments, service: str) -> None:
+    env = environments[service]
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == []
+    assert _names_holding(env, set(stack.secret_values)) == []
+
+
+def test_config_uses_fake_test_values_not_dev_env(stack, environments) -> None:
+    """The dev .env is not read: db receives exactly this run's fake passwords."""
+    env = environments["db"]
+    mismatched = sorted(
+        var for role, var in ROLE_PASSWORD_VARS.items() if env.get(var) != stack.passwords[role]
+    )
+    assert mismatched == []
+    superuser_matches = env.get("POSTGRES_PASSWORD") == stack.superuser_password
+    assert superuser_matches
