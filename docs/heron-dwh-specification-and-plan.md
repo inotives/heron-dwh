@@ -269,7 +269,7 @@ heron-dwh/
 
 | Phase | Name | Status | Target Focus | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Phase 0** | Monorepo Scaffolding & Infrastructure Baseline | `Not Started` | Docker Compose, Postgres RBAC, `uv`, `dbt`, Next.js shell | — |
+| **Phase 0** | Monorepo Scaffolding & Infrastructure Baseline | `Completed` | Docker Compose, Postgres RBAC, `uv`, `dbt`, Next.js shell | Accepted 2026-12-13 (PR #2) |
 | **Phase 1** | Core Auth, Extensible Identity & Application RBAC | `Not Started` | Bearer auth, `users`/`auth_accounts`, 3 roles, seed users, `/mcp` auth | — |
 | **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Not Started` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | — |
 | **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Not Started` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | — |
@@ -298,6 +298,7 @@ heron-dwh/
   * `GET /api/v1/health` returns `503` when a DB pool is unavailable.
   * `GET /api/v1/health` returns `200 OK` and backs the Compose healthcheck; frontend renders the base shell.
   * `git grep` finds no hard-coded passwords or secrets in tracked files.
+* **Completion note (2026-12-13):** Accepted by the human and merged in PR #2 (IP-0001). Every Exit Criterion was verified live after the final change: the stack starts with `migrate` exiting 0; `dbt debug` passes as `dbt_transformer`; the integration suite (247 tests) proves the role and network boundaries; health returns `200`, and `503` with `db` stopped; the frontend renders the shell; gitleaks finds no secrets. CI and the secret scan pass on the PR. D18 needs `gateway_mode_ipv4: isolated` on the internal networks (Docker Engine 28+), verified on OrbStack only. Follow-ups: BL-0001 to BL-0006.
 
 ---
 
