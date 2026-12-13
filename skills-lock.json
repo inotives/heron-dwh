@@ -1,0 +1,29 @@
+{
+  "skills": {
+    "frontend-design": {
+      "commit": "c82f95bc9d46711013adb11f692bcd915f559ce0",
+      "computedHash": "83485963700bcf11d5bf78118facb301676b69d918fee2e45a95e7f1a2840f6c",
+      "skillPath": "skills/frontend-design/SKILL.md",
+      "source": "anthropics/skills",
+      "sourceType": "github"
+    },
+    "trinary-agents": {
+      "commit": "8175aedbd5d375b55f5217e9ba84fddd020f4489",
+      "computedHash": "ab5f9f3832462d81ce2f1a0f2a1b2d575c21f0dcc3a65214c05589cd365fecce",
+      "skillPath": "skills/trinary-agents/SKILL.md",
+      "source": "inotives/trinary-agents",
+      "sourceType": "github"
+    },
+    "trinary-rapid": {
+      "computedHash": "c709037cdea6135501ee39cd93410028e9495985d4e17401cbed2ba1df16c286",
+      "source": "../trinary-agents",
+      "sourceType": "local"
+    },
+    "trinary-tweak": {
+      "computedHash": "2d57fc2aa0692ee8c2bfa979228c360bea115f3b17b8a213cf362367d4e88706",
+      "source": "../trinary-agents",
+      "sourceType": "local"
+    }
+  },
+  "version": 2
+}
