@@ -24,7 +24,7 @@ The `pytest -m integration` suite runs locally only (Phase 0 CI is lean). When i
 
 ## Discussion
 
-- None yet.
+- [2026-12-14] From IP-0002 T-0006 review: before integration tests run in CI, run them with `--tb=short` (or redact headers in the test client). pytest's default long traceback prints frame arguments, so an unexpected httpx or `http.client` error could print a header dict holding a test session cookie or PAT; `-l`/`--showlocals` would print locals too.
 
 ## Open questions
 
