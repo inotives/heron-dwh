@@ -22,8 +22,8 @@ This repository installs three Trinary skills in `.agents/skills/` (linked from 
 
 | Skill | Use it for | Records |
 | :--- | :--- | :--- |
-| `trinary-agents` | Large, long, or complex work: every spec phase, multi-module features, or more than about five steps. Interview, approved plan (IP), dependency-tracked tasks, one worker and one independent reviewer per task, human acceptance. | `trinary-workspace/features/IP-XXXX--<slug>/` |
-| `trinary-rapid` | Shorter, well-bounded changes: a small feature or fix with clear acceptance checks. Short interview, one plan approval, one implementation pass, one independent review, a rendered report, human acceptance. | `trinary-workspace/rapid/RF-XXXX--<slug>/` |
+| `trinary-agents` | Large, long, or complex work: every spec phase, multi-module features, or more than about five steps. Interview, one approval of the plan (IP) and task list with a fixed verify command, dependency-tracked tasks, one independent review of the finished feature (plus per-task review for risky tasks), human acceptance. | `trinary-workspace/features/IP-XXXX--<slug>/` |
+| `trinary-rapid` | Shorter, well-bounded changes: a small feature or fix with clear acceptance checks. Short interview, one plan approval with a fixed verify command, one implementation pass, one independent review for code changes, a Markdown report, human acceptance. | `trinary-workspace/rapid/RF-XXXX--<slug>/` |
 | `trinary-tweak` | Small changes that need direct, repeated feedback, typically UI polish. The human asks, the agent changes, the human checks, repeat. One checkpoint commit per kept change; no plan or reviewer gate. | `trinary-workspace/tweak/TW-XXXX--<slug>/` |
 
 - If the work outgrows its skill, escalate: a tweak that needs upfront decisions moves to `trinary-rapid`; a rapid feature that needs multiple tasks moves to `trinary-agents`. Follow each skill's own escalation rules.

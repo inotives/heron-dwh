@@ -33,7 +33,21 @@ Summarize the request, quoting the human where practical, and the relevant repos
 
 ## Acceptance checks
 
-- [ ] State each check, with a command where possible.
+- [ ] State each check — proved by the verify command, or `manual: <method>`.
+
+## Verify
+
+Fixed at the plan commit. Changing it is a plan change and needs the human's
+approval. Prefer commands that run the feature end to end.
+
+```sh
+# command(s) that prove the acceptance checks
+```
+
+## Review
+
+- independent — any code change, refactors included. Or: self-verified — only
+  docs, copy, or configuration with no behavior change; say why.
 
 ## Steps
 
