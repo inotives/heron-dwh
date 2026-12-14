@@ -43,6 +43,8 @@ def _settings(key: str = FAKE_KEY, ttl: int = 60) -> Settings:
         db_name="heron",
         app_writer_password="test-secret-not-real-writer",
         mcp_reader_password="test-secret-not-real-reader",
+        seed_superadmin_email="admin@example.com",
+        seed_superadmin_password="test-secret-not-real-seed",
         jwt_secret_key=key,
         jwt_ttl_minutes=ttl,
     )

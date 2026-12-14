@@ -12,7 +12,8 @@ in teardown, also when setup fails.
 Safety rules (AGENTS.md):
 - The project name must be `heron-test` or start with `heron-test-`; `heron`
   (the dev project and its pgdata) is refused.
-- Every password and the JWT signing key is a fresh fake value
+- Every password, the JWT signing key and every seed password is a fresh
+  fake value
   (`test-secret-not-real-...`). The dev .env is never read: Compose gets an
   empty --env-file, and inherited variables that Compose would interpolate
   are removed from its environment.
@@ -57,7 +58,26 @@ HEAD_REVISION = "0002_auth_schema"
 
 # Variables Compose would interpolate from the caller's shell, where a shell
 # value beats --env-file. They are removed so only the fake values apply.
-_SCRUBBED_PREFIXES = ("COMPOSE_", "DB_", "POSTGRES_", "JWT_")
+_SCRUBBED_PREFIXES = ("COMPOSE_", "DB_", "POSTGRES_", "JWT_", "SEED_")
+
+# Seed accounts (spec 4.4): role -> (email variable, password variable, email).
+SEED_ACCOUNTS = {
+    "super_admin": (
+        "SEED_SUPERADMIN_EMAIL",
+        "SEED_SUPERADMIN_PASSWORD",
+        "it-superadmin@example.com",
+    ),
+    "data_engineer": (
+        "SEED_DATA_ENGINEER_EMAIL",
+        "SEED_DATA_ENGINEER_PASSWORD",
+        "it-engineer@example.com",
+    ),
+    "data_analyst": (
+        "SEED_DATA_ANALYST_EMAIL",
+        "SEED_DATA_ANALYST_PASSWORD",
+        "it-analyst@example.com",
+    ),
+}
 _SCRUBBED_SUFFIXES = ("_PASSWORD",)
 
 
@@ -81,6 +101,7 @@ class ComposeStack:
     passwords: dict[str, str]
     superuser_password: str
     jwt_secret_key: str
+    seed_passwords: dict[str, str]
     env_file: Path
     host: str = "127.0.0.1"
     port: int = 0
@@ -91,7 +112,20 @@ class ComposeStack:
 
     @property
     def secret_values(self) -> list[str]:
-        return [*self.passwords.values(), self.superuser_password, self.jwt_secret_key]
+        return [
+            *self.passwords.values(),
+            self.superuser_password,
+            self.jwt_secret_key,
+            *self.seed_passwords.values(),
+        ]
+
+    def seed_env(self) -> dict[str, str]:
+        """The seed variables, as the backend service receives them."""
+        env = {}
+        for role, (email_var, password_var, email) in SEED_ACCOUNTS.items():
+            env[email_var] = email
+            env[password_var] = self.seed_passwords[role]
+        return env
 
     def network(self, key: str) -> str:
         return f"{self.project}_{key}"
@@ -183,6 +217,7 @@ def _compose_environment(stack: ComposeStack) -> dict[str, str]:
     )
     for role, var in ROLE_PASSWORD_VARS.items():
         env[var] = stack.passwords[role]
+    env.update(stack.seed_env())
     return env
 
 
@@ -219,6 +254,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ComposeStack]:
         passwords={role: _fake_secret(role) for role in APP_ROLES},
         superuser_password=_fake_secret("postgres"),
         jwt_secret_key=_fake_secret("jwt"),
+        seed_passwords={role: _fake_secret(f"seed-{role}") for role in SEED_ACCOUNTS},
         env_file=env_file,
     )
     test_stack._compose_env = _compose_environment(test_stack)

@@ -104,6 +104,14 @@ services:
       MCP_READER_PASSWORD: ${MCP_READER_PASSWORD:?MCP_READER_PASSWORD is required}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
       JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-60}
+      # Seed accounts (spec 4.4). The data_engineer and data_analyst pairs are
+      # optional: both empty skips the account.
+      SEED_SUPERADMIN_EMAIL: ${SEED_SUPERADMIN_EMAIL:?SEED_SUPERADMIN_EMAIL is required}
+      SEED_SUPERADMIN_PASSWORD: ${SEED_SUPERADMIN_PASSWORD:?SEED_SUPERADMIN_PASSWORD is required}
+      SEED_DATA_ENGINEER_EMAIL: ${SEED_DATA_ENGINEER_EMAIL:-}
+      SEED_DATA_ENGINEER_PASSWORD: ${SEED_DATA_ENGINEER_PASSWORD:-}
+      SEED_DATA_ANALYST_EMAIL: ${SEED_DATA_ANALYST_EMAIL:-}
+      SEED_DATA_ANALYST_PASSWORD: ${SEED_DATA_ANALYST_PASSWORD:-}
       DOCKER_HOST: tcp://docker-proxy:2375
     networks:
       - data

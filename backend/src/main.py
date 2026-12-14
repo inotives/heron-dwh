@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 
 from src.core.config import SettingsError, load_settings
 from src.core.db import Databases
+from src.core.seed import seed_users
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("heron.backend")
@@ -26,6 +27,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.error("startup aborted: %s", exc)
         raise SystemExit(1) from None
     databases = Databases(settings)
+    try:
+        await seed_users(databases.app_writer, settings)
+    except Exception as exc:
+        # Only the exception type: driver messages can carry connection detail.
+        logger.error("startup aborted: user seed failed (%s)", type(exc).__name__)
+        await databases.dispose()
+        raise SystemExit(1) from None
     app.state.settings = settings
     app.state.databases = databases
     try:
