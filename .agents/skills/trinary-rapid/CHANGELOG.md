@@ -4,6 +4,54 @@ All notable changes to the `trinary-rapid` skill. Versions follow
 [Semantic Versioning](https://semver.org/); each release's section is used as
 its GitHub Release notes.
 
+## 2.0.0
+
+Breaking: the plan gains a fixed verify command and a review decision, and
+the HTML report is removed. Rationale: `docs/revamp-plan-unhobbling.md` in
+the repository.
+
+### Changed
+
+- The plan has a `## Verify` command fixed at the plan commit. It runs once
+  after implementation, read from the plan commit rather than the working
+  tree, and again on `HEAD` if review fixes changed code; changing it is a
+  plan change. The plan commit's SHA is recorded in Decisions and committed
+  with the implementation. With an ignored workspace, a SHA-256 of the
+  approved `## Acceptance checks` and `## Verify` sections (with ticks
+  ignored) is recorded instead and checked before verifying.
+- The plan has a `## Review` decision. Every code change, refactors
+  included, keeps one independent review; only docs, copy, or configuration
+  with no behavior change may finish `self-verified`, with the reason given
+  and the human able to override it at approval.
+- The reviewer gets a brief (`references/review.md`): it reads checks from
+  the plan commit, reads the verify output and reruns only what it doubts,
+  and tags findings `Important`, `Nit`, or `Pre-existing`. A second review,
+  on the new diff only, runs when a fix was large or the human asks.
+- When the harness cannot start an independent reviewer, the agent asks the
+  human whether to continue self-verified, as trinary-agents does.
+- The report is Markdown only. Before presenting it, the agent checks that
+  the `RESULT:` line agrees with the check results and that the review stamp
+  matches what happened.
+- The report's `status` stays `Awaiting Human Acceptance` after a change
+  request until the report is rewritten.
+- Implementation commits end with a `Verified:` trailer naming what ran, or
+  `Verified: none`.
+- `SKILL.md` is rewritten as goals, reasons, and hard limits (1,999 words,
+  from 3,172). Templates are linked from `references/` instead of being
+  repeated inline, and the backlog item template moves to
+  `references/backlog-item-template.md`.
+
+### Removed
+
+- The HTML report: `scripts/render_report.py`, its tests,
+  `references/report.md`, `assets/report/`, and `report.html`.
+
+### Migration
+
+- A rapid plan from 1.x has no `## Verify` section. 2.0.0 does not change it
+  silently: the human finishes it on 1.1.0, or approves adding `## Verify`
+  and `## Review` as a plan change.
+
 ## 1.1.0
 
 ### Changed

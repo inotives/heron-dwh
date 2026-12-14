@@ -8,19 +8,17 @@
       "sourceType": "github"
     },
     "trinary-agents": {
-      "commit": "8175aedbd5d375b55f5217e9ba84fddd020f4489",
-      "computedHash": "ab5f9f3832462d81ce2f1a0f2a1b2d575c21f0dcc3a65214c05589cd365fecce",
-      "skillPath": "skills/trinary-agents/SKILL.md",
-      "source": "inotives/trinary-agents",
-      "sourceType": "github"
+      "computedHash": "c3f2d848ad0ac89e471f26b5f1f5399be6d642914e4ec1d9c4b8f6f37d5dc868",
+      "source": "../trinary-agents",
+      "sourceType": "local"
     },
     "trinary-rapid": {
-      "computedHash": "c709037cdea6135501ee39cd93410028e9495985d4e17401cbed2ba1df16c286",
+      "computedHash": "be9efc6482e1cfd158b1ff47b5e6b1233a7d2fe67bb2a99b8cfbc6a76991111c",
       "source": "../trinary-agents",
       "sourceType": "local"
     },
     "trinary-tweak": {
-      "computedHash": "2d57fc2aa0692ee8c2bfa979228c360bea115f3b17b8a213cf362367d4e88706",
+      "computedHash": "1bf1703c1d4a38d0be3dfc6027cc34d4eafefb553968684556383e6e32364599",
       "source": "../trinary-agents",
       "sourceType": "local"
     }

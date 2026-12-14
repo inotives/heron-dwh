@@ -4,6 +4,30 @@ All notable changes to the `trinary-tweak` skill. Versions follow
 [Semantic Versioning](https://semver.org/); each release's section is used as
 its GitHub Release notes.
 
+## 1.1.0
+
+A light pass to match the conventions of trinary-agents 2.0.0 and
+trinary-rapid 2.0.0. The workflow and the session record format are
+unchanged; sessions from 1.0.x resume as before.
+
+### Changed
+
+- `SKILL.md` is rewritten as goals, reasons, and hard limits: 2,253 words,
+  from 2,953, and 27 uses of "never / do not / only", from 36. Each hard
+  limit (the human's work and records, the default branch, one open session
+  per branch, the review stamp, evidence for checks, push and merge) now says
+  why it holds, and session start-up states its goal before its cases.
+- The session template and the backlog item template move to
+  `references/session-template.md` and
+  `references/backlog-item-template.md`. The change-entry format stays in
+  `SKILL.md` step 3.
+
+### Added
+
+- Commits end with a `Verified:` trailer naming what ran, for example
+  `Verified: npm run lint (passed), human-checked`, or
+  `Verified: human-checked`, matching the other trinary skills.
+
 ## 1.0.1
 
 ### Fixed

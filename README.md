@@ -208,6 +208,7 @@ The override attaches `db` to an extra bridge network, `heron_db_host` (dev only
 
   Then recreate the services that use the changed passwords, for example `docker compose up -d --force-recreate backend`. `POSTGRES_PASSWORD` is applied only at first init; changing it later in `.env` has no effect.
 - **Network option changes** (for example, a stack created before the isolated gateway mode): run `docker compose down` (without `-v`, so `pgdata` stays), then `docker compose up -d`. A plain `up` is not enough: Compose v5.5 recreates the changed networks, but reattaches the running `db` without its `db` service alias, so `migrate` fails with a name resolution error.
+- **Trinary skill updates:** follow [Update the Trinary skills](INSTRUCTIONS.md#update-the-trinary-skills) in `INSTRUCTIONS.md`.
 
 ### Checks
 
@@ -242,6 +243,7 @@ INTERNAL_API_URL=http://127.0.0.1:8000 pnpm dev    # optional dev server on the 
 | [docs/heron-dwh-specification-and-plan.md](docs/heron-dwh-specification-and-plan.md) | Canonical specification, locked architectural decisions (D-numbered), and living phase tracker. |
 | [docs/financial-mcp-data-warehouse-specification-plan.md](docs/financial-mcp-data-warehouse-specification-plan.md) | Initial project specification draft (reference only). |
 | [AGENTS.md](AGENTS.md) | Non-negotiable architectural invariants and workflow rules for contributors and coding agents. |
+| [INSTRUCTIONS.md](INSTRUCTIONS.md) | Maintenance procedures, such as updating the Trinary skills. |
 | [CLAUDE.md](CLAUDE.md) | Claude Code entrypoint referencing `AGENTS.md`. |
 | [LICENSE](LICENSE) | MIT License. |
 
