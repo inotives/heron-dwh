@@ -32,6 +32,33 @@
 
 ---
 
+## Philosophy
+
+heron-dwh is a simple data warehouse and ELT tool for small- to medium-scale workloads. It is for teams and individuals who want a reliable pipeline without running a data platform.
+
+It grew out of hands-on use of Airflow, Dagster, and Prefect. Each does some things very well, and each brings costs a small setup does not need. No single tool fit, so heron-dwh keeps the parts that earn their place and leaves out the rest.
+
+**Keep resources small.**
+
+- One PostgreSQL 17 database is both the warehouse and the run metadata store. There is no separate metadata database, message broker, or worker cluster.
+- One long-running backend schedules jobs, orchestrates them, and serves the API and UI data.
+- Jobs run in short-lived containers that exit when they finish, so an idle stack costs little.
+- The whole stack runs with `docker compose up` on one machine.
+
+**Keep the good parts of a full orchestrator.**
+
+- **Parallel processing:** each ingestion job runs in its own container, so independent sources can load at the same time. dbt builds independent models in parallel threads.
+- **Dependency-aware runs:** a successful load triggers the downstream `dbt build`. Concurrent loads coalesce into one refresh, so no refresh is skipped and none runs twice.
+- **Observability:** every run records its status, exit code, and logs in `audit.*`, visible in the UI.
+- **Isolation:** each job gets only the credentials, network access, and CPU/memory limits it needs.
+
+**Leave out what small setups pay for but rarely use.**
+
+- No DAG framework to learn. A pipeline is a source connector plus dbt models, and dbt's own graph orders the transformations.
+- No always-on worker pool, executor, or queue service to size and maintain.
+
+**Know the limit.** heron-dwh targets a single host and a single Postgres. When a workload outgrows that, a distributed orchestrator is the better tool.
+
 ## What It Is
 
 heron-dwh is a multi-source financial data warehouse and analytics workbench. It ingests market data from external vendors into PostgreSQL 17, transforms it through a strict 4-tier dbt pipeline (`raw` -> `staging` -> `intermediate` -> `mart`), and serves unified domain data to both an interactive D3.js web UI and AI agents over the Model Context Protocol (MCP).
