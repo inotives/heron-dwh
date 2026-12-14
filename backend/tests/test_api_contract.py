@@ -98,6 +98,20 @@ def test_credential_management_documents_login_session_403() -> None:
     assert "403" not in paths["/api/v1/auth/me"]["get"]["responses"]
 
 
+def test_admin_writes_document_login_session_403() -> None:
+    paths = app.openapi()["paths"]
+    for path, method in (
+        ("/api/v1/admin/users", "post"),
+        ("/api/v1/admin/users/{user_id}", "patch"),
+        ("/api/v1/admin/users/{user_id}/tokens/{token_id}", "delete"),
+    ):
+        description = paths[path][method]["responses"]["403"]["description"]
+        assert "login session" in description, (path, method)
+    # Admin reads accept PATs; no login-session 403 is documented for them.
+    for path in ("/api/v1/admin/users", "/api/v1/admin/users/{user_id}/tokens"):
+        assert "403" not in paths[path]["get"]["responses"], path
+
+
 @pytest.fixture
 async def client():
     app.state.databases = SimpleNamespace(app_writer=None)

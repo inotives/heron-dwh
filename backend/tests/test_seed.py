@@ -1,3 +1,8 @@
+import logging
+
+import pytest
+
+import src.main
 from src.cli import _report
 from src.core.auth import Role
 from src.core.config import Settings
@@ -51,3 +56,44 @@ def test_cli_report_shows_counts_and_emails_only() -> None:
     for rendered in (report, repr(result), repr(accounts)):
         assert FAKE_ADMIN not in rendered
         assert FAKE_ANALYST not in rendered
+
+
+class FakeDatabases:
+    def __init__(self, settings: Settings) -> None:
+        self.app_writer = object()
+        self.disposed = False
+
+    async def dispose(self) -> None:
+        self.disposed = True
+
+
+async def test_lifespan_seed_failure_exits_and_logs_only_the_type(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    detail = "connection to test-secret-not-real-dsn failed"
+    created: list[FakeDatabases] = []
+
+    def databases(settings: Settings) -> FakeDatabases:
+        created.append(FakeDatabases(settings))
+        return created[-1]
+
+    async def failing_seed(engine, settings: Settings) -> None:
+        raise ConnectionRefusedError(detail)
+
+    monkeypatch.setattr(src.main, "load_settings", _settings)
+    monkeypatch.setattr(src.main, "Databases", databases)
+    monkeypatch.setattr(src.main, "seed_users", failing_seed)
+    caplog.set_level(logging.INFO)
+
+    with pytest.raises(SystemExit) as exited:
+        async with src.main.lifespan(src.main.app):
+            pytest.fail("the lifespan must not start after a failed seed")
+
+    assert exited.value.code == 1
+    assert exited.value.__cause__ is None
+    assert exited.value.__suppress_context__
+    assert [d.disposed for d in created] == [True]
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages == ["startup aborted: user seed failed (ConnectionRefusedError)"]
+    assert detail not in caplog.text
+    assert FAKE_ADMIN not in caplog.text

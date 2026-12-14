@@ -92,10 +92,16 @@ def _assert_no_secret(stack: ComposeStack, text: str) -> None:
 @pytest.fixture(scope="module")
 def backend(stack: ComposeStack) -> Iterator[ComposeStack]:
     # Earlier in-process tests may have seeded the same emails; start clean so
-    # the container's first startup is the first seed run.
+    # the container's first startup is the first seed run. A running backend
+    # would not start again, so remove it first.
+    stack.compose("rm", "--stop", "--force", "backend", check=False, timeout=120)
     _delete_users(stack, SEED_EMAILS)
-    _wait_backend(stack)
-    yield stack
+    try:
+        _wait_backend(stack)
+        yield stack
+    finally:
+        # Later modules (test_phase1_exit_criteria) start the backend themselves.
+        stack.compose("rm", "--stop", "--force", "backend", check=False, timeout=120)
 
 
 def test_first_startup_creates_configured_accounts(backend: ComposeStack) -> None:

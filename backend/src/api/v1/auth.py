@@ -183,7 +183,7 @@ async def change_password(
 ) -> AccessTokenResponse:
     """Change the caller's password, end all their login sessions and return a fresh JWT.
 
-    PATs keep working. Wrong current passwords count in the login limiter.
+    Existing PATs stay valid after the change. Wrong current passwords count in the login limiter.
     Only a login JWT may call this; a PAT gets ``403``.
     """
     new_password = checked_new_password(body.new_password)

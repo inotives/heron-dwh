@@ -400,7 +400,7 @@ async def test_pat_cannot_manage_credentials(api: Api) -> None:
         assert (await api.client.get(path, headers=pat)).status_code == 200
     assert (await api.login(email, password)).status_code == 200
 
-    # A super_admin PAT keeps admin access.
+    # A super_admin PAT keeps admin read access (writes: test_admin_writes_need_login_session).
     admin_created = await api.create_pat(await api.seed_headers("super_admin"))
     admin_pat = bearer(admin_created["token"])
     users = await api.client.get("/api/v1/admin/users", headers=admin_pat)
@@ -409,6 +409,71 @@ async def test_pat_cannot_manage_credentials(api: Api) -> None:
     assert tokens.status_code == 200
     minted = await api.client.post("/api/v1/auth/tokens", json={}, headers=admin_pat)
     assert minted.status_code == 403
+    api.sql("DELETE FROM auth.personal_access_tokens WHERE id = %s", (admin_created["id"],))
+
+
+async def test_admin_writes_need_login_session(api: Api) -> None:
+    user_id, email, password = await api.create_user()
+    user_jwt = bearer(await api.token(email, password))
+    target = await api.create_pat(user_jwt)
+    admin_jwt = await api.seed_headers("super_admin")
+    admin_created = await api.create_pat(admin_jwt)
+    admin_pat = bearer(admin_created["token"])
+    new_email = _email()
+
+    def state() -> list[tuple]:
+        return api.sql(
+            "SELECT u.id, u.email, u.display_name, u.role::text, u.is_active,"
+            " u.sessions_valid_after, u.updated_at, a.password_hash, a.updated_at,"
+            " (SELECT array_agg((t.id, t.revoked_at) ORDER BY t.id)"
+            " FROM auth.personal_access_tokens t WHERE t.user_id = u.id)"
+            " FROM auth.users u LEFT JOIN auth.auth_accounts a ON a.user_id = u.id"
+            " ORDER BY u.id"
+        )
+
+    writes = [
+        (
+            "POST",
+            "/api/v1/admin/users",
+            {"email": new_email, "role": "super_admin", "password": _password()},
+        ),
+        ("POST", "/api/v1/admin/users", {}),  # 403 before 422
+        ("PATCH", f"/api/v1/admin/users/{user_id}", {"password": _password()}),
+        ("PATCH", f"/api/v1/admin/users/{user_id}", {"role": "super_admin"}),
+        ("PATCH", f"/api/v1/admin/users/{user_id}", {"email": "x"}),  # 403 before 422
+        ("PATCH", f"/api/v1/admin/users/{UNKNOWN}", {"is_active": False}),  # 403 before 404
+        ("DELETE", f"/api/v1/admin/users/{user_id}/tokens/{target['id']}", None),
+        ("DELETE", f"/api/v1/admin/users/{user_id}/tokens/{UNKNOWN}", None),
+    ]
+    before = state()
+    for method, path, body in writes:
+        response = await _call(api, method, path, body, admin_pat)
+        assert response.status_code == 403, (method, path)
+        assert response.json() == {"detail": "login session required"}
+    assert state() == before
+    assert api.sql("SELECT count(*) FROM auth.users WHERE email = %s", (new_email,)) == [(0,)]
+    assert await api.status(bearer(target["token"])) == 200
+    assert (await api.login(email, password)).status_code == 200
+
+    # A lower role with a PAT gets the role error first.
+    analyst_pat = bearer((await api.create_pat(user_jwt, name="analyst"))["token"])
+    for method, path, body in writes:
+        response = await _call(api, method, path, body, analyst_pat)
+        assert response.status_code == 403, (method, path)
+        assert response.json() == {"detail": "forbidden"}
+
+    # Reads still accept the PAT; the same writes work with the login JWT.
+    assert (await api.client.get("/api/v1/admin/users", headers=admin_pat)).status_code == 200
+    tokens = await api.client.get(f"/api/v1/admin/users/{user_id}/tokens", headers=admin_pat)
+    assert tokens.status_code == 200
+    renamed = await api.client.patch(
+        f"/api/v1/admin/users/{user_id}", json={"display_name": "renamed"}, headers=admin_jwt
+    )
+    assert renamed.status_code == 200
+    revoked = await api.client.delete(
+        f"/api/v1/admin/users/{user_id}/tokens/{target['id']}", headers=admin_jwt
+    )
+    assert revoked.status_code == 204
     api.sql("DELETE FROM auth.personal_access_tokens WHERE id = %s", (admin_created["id"],))
 
 

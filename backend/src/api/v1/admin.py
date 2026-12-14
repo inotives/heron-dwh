@@ -5,6 +5,11 @@ Emails are immutable in Phase 1: ``PATCH`` changes only ``display_name``,
 removes access. A password reset or a deactivation ends the user's login
 sessions (``sessions_valid_after``); PATs end only on deactivation.
 
+Reads accept a login JWT or a PAT. Writes (create, update, PAT revocation)
+need a login JWT: a ``super_admin`` PAT gets ``403``, so a leaked PAT cannot
+create a user or reset a password (D24). The role check runs first, then the
+login-session check, both before body schema validation and any database write.
+
 The last active ``super_admin`` guard runs in the same transaction as the
 update, after locking every active ``super_admin`` row (in id order, so two
 concurrent requests cannot deadlock or both pass the check).
@@ -36,10 +41,16 @@ from src.api.v1.common import (
     revoke_token,
     set_local_password,
 )
-from src.core.auth import Role
+from src.core.auth import Role, require_login_session
 from src.core.security import InvalidEmailError, hash_password, normalize_email
 
 logger = logging.getLogger(__name__)
+
+# Runs after the router's super_admin guard, so a lower role still gets "forbidden".
+LOGIN_SESSION = [Depends(require_login_session)]
+ADMIN_WRITE_403 = {
+    403: {"description": "Not a super_admin, or a PAT instead of a login session (JWT)"}
+}
 
 router = APIRouter(
     prefix="/api/v1/admin",
@@ -109,7 +120,8 @@ async def list_users(engine: AppWriter) -> list[AdminUserResponse]:
 @router.post(
     "/users",
     status_code=status.HTTP_201_CREATED,
-    responses={409: {"description": "Email already exists"}},
+    dependencies=LOGIN_SESSION,
+    responses={**ADMIN_WRITE_403, 409: {"description": "Email already exists"}},
 )
 async def create_user(body: UserCreateRequest, engine: AppWriter) -> AdminUserResponse:
     try:
@@ -153,7 +165,9 @@ async def create_user(body: UserCreateRequest, engine: AppWriter) -> AdminUserRe
 
 @router.patch(
     "/users/{user_id}",
+    dependencies=LOGIN_SESSION,
     responses={
+        **ADMIN_WRITE_403,
         404: {"description": "No such user"},
         409: {"description": "Would leave no active super_admin"},
     },
@@ -238,7 +252,8 @@ async def list_user_tokens(user_id: UUID, engine: AppWriter) -> list[TokenRespon
 @router.delete(
     "/users/{user_id}/tokens/{token_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    responses={404: {"description": "No such token for this user"}},
+    dependencies=LOGIN_SESSION,
+    responses={**ADMIN_WRITE_403, 404: {"description": "No such token for this user"}},
 )
 async def revoke_user_token(user_id: UUID, token_id: UUID, engine: AppWriter) -> None:
     await revoke_token(engine, user_id, token_id)

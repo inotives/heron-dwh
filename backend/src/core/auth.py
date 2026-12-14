@@ -277,8 +277,9 @@ async def require_login_session(
 ) -> CurrentUser:
     """The current user if they hold a login JWT, else ``403``.
 
-    Guards credential management (new PATs, PAT revocation, password change),
-    so a leaked PAT cannot mint a longer-lived PAT or revoke the user's others.
+    Guards credential management (new PATs, PAT revocation, password change)
+    and admin writes, so a leaked PAT cannot mint a longer-lived PAT, revoke
+    the user's others, create a user or reset a password.
     """
     if user.auth_method is not AuthMethod.JWT:
         logger.info("request refused: login session required")
