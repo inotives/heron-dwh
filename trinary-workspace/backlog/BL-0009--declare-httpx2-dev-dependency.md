@@ -20,7 +20,8 @@ promoted_to: null
 
 ## Discussion
 
-- None yet.
+- [2026-12-14] T-0009 worker and reviewer: `backend/src/mcp_app.py` now imports `mcp` directly, also only a transitive dependency of `fastmcp`. Consider declaring `mcp` as a direct runtime dependency in the same change.
+- [2026-12-14] T-0009 reviewer: the MCP session-id log redactor depends on the exact `mcp` log wording. Declare `mcp` with a pinned version range and re-check the redactor tests on every `mcp` upgrade.
 
 ## Open questions
 

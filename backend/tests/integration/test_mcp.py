@@ -7,6 +7,8 @@ accepted cases use FastMCP's own client. Users made here use
 are generated per run and never printed.
 """
 
+import json
+import logging
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -38,6 +40,13 @@ INITIALIZE = {
     },
 }
 MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+CALL_WHOAMI = {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {"name": "whoami", "arguments": {}},
+}
 
 
 def _password() -> str:
@@ -99,6 +108,33 @@ class Mcp:
     async def initialize(self, headers: dict[str, str]) -> httpx.Response:
         return await self.client.post("/mcp", json=INITIALIZE, headers={**MCP_HEADERS, **headers})
 
+    async def open_session(self, token: str) -> str:
+        """Open an MCP session with raw JSON-RPC; return its ``mcp-session-id``."""
+        response = await self.initialize(bearer(token))
+        assert response.status_code == 200
+        session_id = response.headers["mcp-session-id"]
+        notified = await self.session_request("POST", session_id, token, INITIALIZED)
+        assert notified.status_code == 202
+        return session_id
+
+    async def session_request(
+        self, method: str, session_id: str, token: str, body: dict | None = None
+    ) -> httpx.Response:
+        headers = {
+            **MCP_HEADERS,
+            **bearer(token),
+            "mcp-session-id": session_id,
+            "mcp-protocol-version": INITIALIZE["params"]["protocolVersion"],
+        }
+        return await self.client.request(method, "/mcp", json=body, headers=headers)
+
+    async def session_whoami(self, session_id: str, token: str) -> dict:
+        response = await self.session_request("POST", session_id, token, CALL_WHOAMI)
+        assert response.status_code == 200
+        result = _jsonrpc_message(response)["result"]
+        assert result["isError"] is False
+        return result["structuredContent"]
+
     def sql(self, query: str, params: tuple = ()) -> None:
         with self.stack.connect("app_writer", autocommit=True) as conn:
             conn.execute(query, params)
@@ -142,6 +178,16 @@ async def mcp(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> AsyncIter
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
             yield Mcp(client=client, stack=stack)
+
+
+def _jsonrpc_message(response: httpx.Response) -> dict:
+    """The single JSON-RPC message of a JSON or SSE response body."""
+    if response.headers["content-type"].startswith("application/json"):
+        return response.json()
+    data = [line[5:].strip() for line in response.text.splitlines() if line.startswith("data:")]
+    messages = [json.loads(item) for item in data if item]
+    assert len(messages) == 1
+    return messages[0]
 
 
 def _assert_rejected(response: httpx.Response) -> None:
@@ -249,3 +295,62 @@ async def test_health_still_public(mcp: Mcp) -> None:
     response = await mcp.client.get("/api/v1/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+async def test_mcp_session_is_bound_to_its_user(mcp: Mcp, caplog) -> None:
+    caplog.set_level(logging.INFO)
+    owner_id, owner_email, owner_password = await mcp.create_user()
+    owner_jwt = await mcp.jwt(owner_email, owner_password)
+    owner_pat = (await mcp.create_pat(owner_jwt))["token"]
+    # Same role as the owner: only the auth.users id tells them apart.
+    _, other_email, other_password = await mcp.create_user()
+    other_jwt = await mcp.jwt(other_email, other_password)
+    other_pat = (await mcp.create_pat(other_jwt))["token"]
+    expected = {"id": str(owner_id), "email": owner_email, "role": "data_analyst"}
+
+    session_id = await mcp.open_session(owner_jwt)
+    assert await mcp.session_whoami(session_id, owner_jwt) == expected
+
+    # Another user's valid credential gets exactly the "unknown session" answer.
+    unknown = await mcp.session_request("POST", uuid4().hex, other_jwt, CALL_WHOAMI)
+    assert unknown.status_code == 404
+    for token in (other_jwt, other_pat):
+        for method in ("POST", "GET", "DELETE"):
+            body = CALL_WHOAMI if method == "POST" else None
+            response = await mcp.session_request(method, session_id, token, body)
+            assert response.status_code == 404, method
+            assert response.content == unknown.content, method
+            for value in (str(owner_id), owner_email, session_id):
+                assert value not in response.text
+                assert value not in str(response.headers)
+
+    # The session survives, and the owner may use it with any own credential.
+    assert await mcp.session_whoami(session_id, owner_jwt) == expected
+    assert await mcp.session_whoami(session_id, owner_pat) == expected
+    fresh_jwt = await mcp.jwt(owner_email, owner_password)
+    assert await mcp.session_whoami(session_id, fresh_jwt) == expected
+
+    # The owner is the user, not the role: a role change keeps the session.
+    patch = await mcp.client.patch(
+        f"/api/v1/admin/users/{owner_id}",
+        json={"role": "data_engineer"},
+        headers=bearer(await mcp.seed_jwt("super_admin")),
+    )
+    assert patch.status_code == 200
+    promoted = {**expected, "role": "data_engineer"}
+    assert await mcp.session_whoami(session_id, owner_jwt) == promoted
+    assert await mcp.session_whoami(session_id, owner_pat) == promoted
+
+    deleted = await mcp.session_request("DELETE", session_id, owner_pat)
+    assert deleted.status_code == 200
+    gone = await mcp.session_request("POST", session_id, owner_jwt, CALL_WHOAMI)
+    assert gone.status_code == 404
+
+    secrets = [owner_jwt, owner_pat, other_jwt, other_pat, fresh_jwt]
+    secrets += [owner_password, other_password, *mcp.stack.secret_values]
+    assert session_id not in caplog.text
+    assert [i for i, value in enumerate(secrets) if value in caplog.text] == []
+    # The SDK did log the session events, with the id redacted.
+    created = [r for r in caplog.records if "Created new transport" in r.getMessage()]
+    assert created
+    assert all("[redacted]" in record.getMessage() for record in created)

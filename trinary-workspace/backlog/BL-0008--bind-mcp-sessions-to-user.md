@@ -2,10 +2,10 @@
 id: BL-0008
 title: Bind MCP sessions to the user who created them
 type: idea
-status: open
+status: promoted
 created_at: 2026-12-14T12:14:00Z
 source: IP-0002 T-0005 reviewer handoff 1
-promoted_to: null
+promoted_to: IP-0002
 ---
 
 # BL-0008: Bind MCP sessions to the user who created them
@@ -21,8 +21,8 @@ promoted_to: null
 
 ## Discussion
 
-- None yet.
+- [2026-12-14] The human chose "Fix now as T-0009 (Recommended)". Promoted into IP-0002 as task T-0009; the IP is canonical from here.
 
 ## Open questions
 
-- Fix in Phase 1 or as part of Phase 4 planning?
+- None. Settled: fix in Phase 1.
