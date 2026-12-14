@@ -4,7 +4,8 @@ Run from backend/:  uv run pytest -m integration
 
 The fixture builds heron-backend:latest, then brings up db and docker-proxy
 in the disposable Compose project `heron-test` (base file plus
-docker/compose.test.yml), runs `migrate`, and creates probe tables as
+docker/compose.test.yml), runs `migrate`, downgrades to the baseline and
+upgrades to head again, and creates probe tables as
 `migrator` and `dbt_transformer`. It always runs `down -v` for `heron-test`
 in teardown, also when setup fails.
 
@@ -50,6 +51,8 @@ MIGRATOR_SCHEMAS = ("auth", "config", "audit", "raw")
 DBT_SCHEMAS = ("staging", "intermediate", "mart")
 APP_SCHEMAS = MIGRATOR_SCHEMAS + DBT_SCHEMAS
 PROBE_TABLE = "it_probe"
+BASELINE_REVISION = "0001_baseline"
+HEAD_REVISION = "0002_auth_schema"
 
 # Variables Compose would interpolate from the caller's shell, where a shell
 # value beats --env-file. They are removed so only the fake values apply.
@@ -192,6 +195,16 @@ def _create_probe_tables(stack: ComposeStack) -> None:
                 conn.execute(f"INSERT INTO {schema}.{PROBE_TABLE} DEFAULT VALUES")
 
 
+def _migration_round_trip(stack: ComposeStack) -> None:
+    """Prove every downgrade works: go back to the baseline, then to head again.
+
+    Both steps run as `migrator` in the `migrate` service. The tests then see
+    the objects as recreated, so the grant tests also cover a re-upgrade.
+    """
+    for args in (("downgrade", BASELINE_REVISION), ("upgrade", "head")):
+        stack.compose("run", "--rm", "--no-TTY", "migrate", "alembic", *args, timeout=180)
+
+
 @pytest.fixture(scope="session")
 def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ComposeStack]:
     name = project_name()
@@ -218,6 +231,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ComposeStack]:
             "up", "--detach", "--wait", "--wait-timeout", "120", "db", "docker-proxy"
         )
         test_stack.compose("run", "--rm", "--no-TTY", "migrate", timeout=180)
+        _migration_round_trip(test_stack)
         published = test_stack.compose("port", "db", "5432").stdout.strip()
         host, _, port = published.rpartition(":")
         if host != "127.0.0.1" or not port.isdigit():
