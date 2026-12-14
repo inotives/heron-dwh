@@ -49,6 +49,9 @@ def normalize_email(value: str) -> str:
 # --- Passwords ---------------------------------------------------------------
 
 PASSWORD_MIN_LENGTH: Final = 12
+# Upper bound for every password input (login, change, admin create/reset,
+# seed), so a caller cannot send huge inputs into argon2.
+PASSWORD_MAX_LENGTH: Final = 128
 
 _password_hash: Final = PasswordHash((Argon2Hasher(),))
 
@@ -59,12 +62,14 @@ DUMMY_PASSWORD_HASH: Final = _password_hash.hash(secrets.token_urlsafe(32))
 
 class PasswordPolicyError(ValueError):
     def __init__(self) -> None:
-        super().__init__(f"password must be at least {PASSWORD_MIN_LENGTH} characters")
+        super().__init__(
+            f"password must be {PASSWORD_MIN_LENGTH} to {PASSWORD_MAX_LENGTH} characters"
+        )
 
 
 def validate_new_password(password: str) -> str:
-    """Enforce the 12-character minimum (no composition rules)."""
-    if len(password) < PASSWORD_MIN_LENGTH:
+    """Enforce 12 to 128 characters (no composition rules)."""
+    if not PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH:
         raise PasswordPolicyError
     return password
 

@@ -11,7 +11,7 @@ own credentials in ``alembic/env.py``.
 Seed accounts (spec 4.4): the super_admin pair is required. The data_engineer
 and data_analyst pairs are optional: a pair is skipped when both values are
 empty and refused when only one is set. Seed emails are stored normalized and
-seed passwords follow the login password policy (12 characters minimum).
+seed passwords follow the login password policy (12 to 128 characters).
 """
 
 from typing import Final
@@ -111,7 +111,7 @@ class Settings(BaseSettings):
     )
     @classmethod
     def _check_seed_password(cls, value: SecretStr, info: ValidationInfo) -> SecretStr:
-        from src.core.security import PASSWORD_MIN_LENGTH
+        from src.core.security import PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH
 
         raw = value.get_secret_value()
         email_field = info.field_name.removesuffix("_password") + "_email"
@@ -128,6 +128,8 @@ class Settings(BaseSettings):
             raise ValueError("is still the change-me placeholder")
         if len(raw) < PASSWORD_MIN_LENGTH:
             raise ValueError(f"is shorter than {PASSWORD_MIN_LENGTH} characters")
+        if len(raw) > PASSWORD_MAX_LENGTH:
+            raise ValueError(f"is longer than {PASSWORD_MAX_LENGTH} characters")
         return value
 
 

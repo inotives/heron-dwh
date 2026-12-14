@@ -205,6 +205,7 @@ def test_seed_superadmin_is_required(env, var: str, value: str | None, reason: s
     [
         ("change-me", "is still the change-me placeholder"),
         ("short-pass1", "is shorter than 12 characters"),
+        ("long-pass1" * 13, "is longer than 128 characters"),
     ],
 )
 def test_seed_bad_password_names_only_the_variable(env, var: str, value: str, reason) -> None:
@@ -212,6 +213,7 @@ def test_seed_bad_password_names_only_the_variable(env, var: str, value: str, re
     message = _seed_error()
     assert f"{var} {reason}" in message
     assert "short-pass1" not in message
+    assert "long-pass1" not in message
     assert message.count("SEED_") == 1
 
 

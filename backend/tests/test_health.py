@@ -1,8 +1,19 @@
+from uuid import uuid4
+
 import httpx
 import pytest
 
+from src.core.auth import AuthMethod, CurrentUser, Role, get_current_user
 from src.core.db import PoolStatus
 from src.main import app
+
+ENGINEER = CurrentUser(
+    id=uuid4(),
+    email="engineer@example.test",
+    display_name=None,
+    role=Role.DATA_ENGINEER,
+    auth_method=AuthMethod.JWT,
+)
 
 
 class FakeDatabases:
@@ -22,7 +33,10 @@ def client_for():
         app.state.databases = FakeDatabases(writer_ok, reader_ok)
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
+    # The details guard (data_engineer+) is covered in the integration suite.
+    app.dependency_overrides[get_current_user] = lambda: ENGINEER
     yield make
+    app.dependency_overrides.clear()
     del app.state.databases
 
 

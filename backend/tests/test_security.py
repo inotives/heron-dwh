@@ -126,15 +126,15 @@ def test_malformed_stored_hash_fails_without_raising(stored: str, caplog) -> Non
     assert FAKE_PASSWORD not in caplog.text
 
 
-@pytest.mark.parametrize("password", ["", "a" * 11, "test-pw-not"])
-def test_new_password_shorter_than_12_is_rejected(password: str) -> None:
+@pytest.mark.parametrize("password", ["", "a" * 11, "test-pw-not", "a" * 129])
+def test_new_password_outside_12_to_128_is_rejected(password: str) -> None:
     with pytest.raises(PasswordPolicyError) as info:
         validate_new_password(password)
-    assert str(info.value) == "password must be at least 12 characters"
+    assert str(info.value) == "password must be 12 to 128 characters"
 
 
-@pytest.mark.parametrize("password", ["a" * 12, "            ", FAKE_PASSWORD])
-def test_new_password_of_12_or_more_is_accepted(password: str) -> None:
+@pytest.mark.parametrize("password", ["a" * 12, "            ", FAKE_PASSWORD, "a" * 128])
+def test_new_password_of_12_to_128_is_accepted(password: str) -> None:
     assert validate_new_password(password) == password
 
 
