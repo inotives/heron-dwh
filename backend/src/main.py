@@ -17,6 +17,7 @@ from src.core.config import SettingsError, load_settings
 from src.core.db import Databases
 from src.core.login_limiter import LoginLimiter
 from src.core.seed import seed_users
+from src.mcp_app import mcp_http_app, mcp_route
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("heron.backend")
@@ -42,7 +43,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.databases = databases
     app.state.login_limiter = LoginLimiter()
     try:
-        yield
+        # The FastMCP lifespan starts the /mcp session manager.
+        async with mcp_http_app.lifespan(mcp_http_app):
+            yield
     finally:
         await databases.dispose()
 
@@ -50,6 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="heron-dwh backend", version="0.1.0", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(admin.router)
+app.router.routes.append(mcp_route)  # /mcp, behind the Bearer verifier
 
 
 @app.exception_handler(RequestValidationError)

@@ -18,7 +18,7 @@ import pytest
 from src.core.login_limiter import LOGIN_WINDOW_SECONDS, LoginLimiter
 from src.core.security import hash_pat, issue_access_token
 from src.main import app, lifespan
-from tests.integration.conftest import DB_NAME, SEED_ACCOUNTS, ComposeStack
+from tests.integration.conftest import DB_NAME, SEED_ACCOUNTS, ComposeStack, running_lifespan
 
 pytestmark = pytest.mark.integration
 
@@ -128,7 +128,7 @@ async def api(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> AsyncIter
     monkeypatch.delenv("JWT_TTL_MINUTES", raising=False)
     monkeypatch.delenv("MIGRATOR_PASSWORD", raising=False)
     clock = Clock()
-    async with lifespan(app):
+    async with running_lifespan(lifespan, app):
         app.state.login_limiter = LoginLimiter(clock=clock)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

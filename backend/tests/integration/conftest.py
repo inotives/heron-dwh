@@ -21,11 +21,13 @@ Safety rules (AGENTS.md):
   output. Command failures report stderr with every fake secret redacted.
 """
 
+import asyncio
 import json
 import os
 import secrets
 import subprocess
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -197,6 +199,38 @@ class ComposeStack:
             sslmode="disable",
             **kwargs,
         )
+
+
+@asynccontextmanager
+async def running_lifespan[T](
+    lifespan: Callable[[T], AbstractAsyncContextManager[None]], app: T
+) -> AsyncIterator[None]:
+    """Run an app lifespan in its own task for the length of the block.
+
+    pytest-asyncio runs an async fixture's setup and teardown in different
+    tasks. The FastMCP lifespan holds anyio cancel scopes, which must exit in
+    the task that entered them, so a fixture cannot enter it directly.
+    """
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def run() -> None:
+        async with lifespan(app):
+            started.set()
+            await stop.wait()
+
+    task = asyncio.create_task(run())
+    waiter = asyncio.create_task(started.wait())
+    await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+    waiter.cancel()
+    if task.done():
+        task.result()  # re-raise a startup failure
+        raise RuntimeError("lifespan exited during startup")
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
 
 
 def _compose_environment(stack: ComposeStack) -> dict[str, str]:
