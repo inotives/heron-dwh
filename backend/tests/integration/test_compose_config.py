@@ -43,7 +43,24 @@ def test_backend_holds_only_its_own_role_passwords(stack, environments) -> None:
     assert sorted(key for key in env if key.endswith("_PASSWORD")) == [
         "APP_WRITER_PASSWORD",
         "MCP_READER_PASSWORD",
+        "SEED_DATA_ANALYST_PASSWORD",
+        "SEED_DATA_ENGINEER_PASSWORD",
+        "SEED_SUPERADMIN_PASSWORD",
     ]
+
+
+def test_only_backend_holds_the_seed_passwords(stack, environments) -> None:
+    seed_values = set(stack.seed_passwords.values())
+    holders = sorted(
+        name
+        for name, env in environments.items()
+        if any(key.startswith("SEED_") for key in env) or _names_holding(env, seed_values)
+    )
+    assert holders == ["backend"]
+    mismatched = sorted(
+        key for key, value in stack.seed_env().items() if environments["backend"].get(key) != value
+    )
+    assert mismatched == []
 
 
 def test_dbt_holds_only_dbt_transformer_password(stack, environments) -> None:
@@ -78,3 +95,14 @@ def test_config_uses_fake_test_values_not_dev_env(stack, environments) -> None:
     assert mismatched == []
     superuser_matches = env.get("POSTGRES_PASSWORD") == stack.superuser_password
     assert superuser_matches
+
+
+def test_only_backend_holds_the_jwt_signing_key(stack, environments) -> None:
+    holders = sorted(
+        name
+        for name, env in environments.items()
+        if "JWT_SECRET_KEY" in env or stack.jwt_secret_key in env.values()
+    )
+    assert holders == ["backend"]
+    key_matches = environments["backend"]["JWT_SECRET_KEY"] == stack.jwt_secret_key
+    assert key_matches

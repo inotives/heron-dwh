@@ -7,18 +7,33 @@ message names only the variable, never the value.
 
 The runtime backend never reads ``MIGRATOR_PASSWORD`` (D19). Alembic reads its
 own credentials in ``alembic/env.py``.
+
+Seed accounts (spec 4.4): the super_admin pair is required. The data_engineer
+and data_analyst pairs are optional: a pair is skipped when both values are
+empty and refused when only one is set. Seed emails are stored normalized and
+seed passwords follow the login password policy (12 to 128 characters).
 """
 
 from typing import Final
 
-from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretStr, ValidationError, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PLACEHOLDER_SECRET: Final = "change-me"  # noqa: S105 - the .env.example placeholder, not a secret
+# HS256 signing key minimum (IP-0002). RFC 7518 asks for a key of at least
+# the hash size, 256 bits.
+JWT_SECRET_MIN_LENGTH: Final = 32
 
 # Role names are fixed in code; only their passwords come from the environment.
 APP_WRITER_ROLE: Final = "app_writer"
 MCP_READER_ROLE: Final = "mcp_reader"
+
+# Optional seed pairs: email field -> password field.
+_OPTIONAL_SEED_PAIRS: Final = {
+    "seed_data_engineer_email": "seed_data_engineer_password",
+    "seed_data_analyst_email": "seed_data_analyst_password",
+}
+_SEED_EMAIL_FIELDS: Final = ("seed_superadmin_email", *_OPTIONAL_SEED_PAIRS)
 
 
 class SettingsError(RuntimeError):
@@ -42,7 +57,20 @@ class Settings(BaseSettings):
     app_writer_password: SecretStr
     mcp_reader_password: SecretStr
 
-    @field_validator("app_writer_password", "mcp_reader_password")
+    # Login JWT signing key (HS256) and lifetime (spec 4.2).
+    jwt_secret_key: SecretStr
+    jwt_ttl_minutes: int = Field(default=60, ge=1, le=1440)
+
+    # Seed accounts (spec 4.4). Field order matters: each password validator
+    # reads its email, and each email validator the emails before it.
+    seed_superadmin_email: str
+    seed_superadmin_password: SecretStr
+    seed_data_engineer_email: str = ""
+    seed_data_engineer_password: SecretStr = Field(default=SecretStr(""), validate_default=True)
+    seed_data_analyst_email: str = ""
+    seed_data_analyst_password: SecretStr = Field(default=SecretStr(""), validate_default=True)
+
+    @field_validator("app_writer_password", "mcp_reader_password", "jwt_secret_key")
     @classmethod
     def _reject_empty_or_placeholder(cls, value: SecretStr) -> SecretStr:
         raw = value.get_secret_value().strip()
@@ -50,6 +78,58 @@ class Settings(BaseSettings):
             raise ValueError("is empty")
         if raw == PLACEHOLDER_SECRET:
             raise ValueError("is still the change-me placeholder")
+        return value
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def _require_long_signing_key(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value().strip()) < JWT_SECRET_MIN_LENGTH:
+            raise ValueError(f"is shorter than {JWT_SECRET_MIN_LENGTH} characters")
+        return value
+
+    @field_validator(*_SEED_EMAIL_FIELDS)
+    @classmethod
+    def _normalize_seed_email(cls, value: str, info: ValidationInfo) -> str:
+        # Imported here: src.core.security imports this module.
+        from src.core.security import InvalidEmailError, normalize_email
+
+        if not value.strip():
+            if info.field_name == "seed_superadmin_email":
+                raise ValueError("is empty")
+            return ""  # an optional pair; the password validator checks the pair
+        try:
+            email = normalize_email(value)
+        except InvalidEmailError:
+            raise ValueError("is not a valid email address") from None
+        for earlier in _SEED_EMAIL_FIELDS[: _SEED_EMAIL_FIELDS.index(info.field_name)]:
+            if info.data.get(earlier) == email:
+                raise ValueError(f"repeats {earlier.upper()}")
+        return email
+
+    @field_validator(
+        "seed_superadmin_password", "seed_data_engineer_password", "seed_data_analyst_password"
+    )
+    @classmethod
+    def _check_seed_password(cls, value: SecretStr, info: ValidationInfo) -> SecretStr:
+        from src.core.security import PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH
+
+        raw = value.get_secret_value()
+        email_field = info.field_name.removesuffix("_password") + "_email"
+        optional = info.field_name in _OPTIONAL_SEED_PAIRS.values()
+        if not raw.strip():
+            # An optional pair with both values empty is skipped. A failed
+            # email is already reported, so it is not reported again here.
+            if optional and info.data.get(email_field, "") == "":
+                return SecretStr("")
+            raise ValueError("is empty")
+        if optional and info.data.get(email_field) == "":
+            raise ValueError(f"is set but {email_field.upper()} is empty")
+        if raw.strip() == PLACEHOLDER_SECRET:
+            raise ValueError("is still the change-me placeholder")
+        if len(raw) < PASSWORD_MIN_LENGTH:
+            raise ValueError(f"is shorter than {PASSWORD_MIN_LENGTH} characters")
+        if len(raw) > PASSWORD_MAX_LENGTH:
+            raise ValueError(f"is longer than {PASSWORD_MAX_LENGTH} characters")
         return value
 
 

@@ -89,6 +89,7 @@ heron-dwh/
 - Docker Engine 28 or newer with the Docker Compose plugin (`docker compose`). The internal `docker` and `data` networks use the bridge option `com.docker.network.bridge.gateway_mode_ipv4: isolated` (D18). Older engines may ignore it silently. The isolation is verified on OrbStack only; run the integration suite (below) to confirm it on your host.
 - [uv](https://docs.astral.sh/uv/) for the backend. `uv sync` installs Python 3.14 from `backend/.python-version`.
 - Node 24 and pnpm. `corepack enable` installs the pnpm version pinned in `frontend/package.json` (`packageManager`).
+- `curl` and [jq](https://jqlang.org/) for the API examples below.
 
 ### Run the stack
 
@@ -103,6 +104,78 @@ docker compose up -d --build
 - Frontend: <http://127.0.0.1:3000>
 
 Stop the stack with `docker compose down`. `docker compose down -v` also deletes the database volume (`pgdata`).
+
+### Accounts and access
+
+`.env` needs these variables (see `.env.example`):
+
+- `JWT_SECRET_KEY`: the login JWT signing key, at least 32 characters. Generate one with `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`. Changing it ends every login session; PATs keep working.
+- `JWT_TTL_MINUTES`: the login session length in minutes (default 60, range 1–1440). There is no refresh: when the JWT expires, log in again. The browser session cookie expires at the same time.
+- `SEED_SUPERADMIN_EMAIL` and `SEED_SUPERADMIN_PASSWORD`: required.
+- `SEED_DATA_ENGINEER_*` and `SEED_DATA_ANALYST_*`: optional. In `.env.example` they ship as `change-me`, which the backend refuses. Set real passwords, or leave both values of a pair empty to skip that account.
+
+A `.env` created before these variables existed fails: Compose stops at config time with `JWT_SECRET_KEY is required` (or the seed variable), and the backend refuses to start until every value is valid. Its error names only the variable, never the value.
+
+Rules for seed accounts and every other account:
+
+- Passwords need 12 to 128 characters. There are no composition rules.
+- Emails are trimmed and lowercased, and must be ASCII without spaces. The three seed emails must differ; the backend refuses a repeated one.
+- Emails cannot be changed after the account is created.
+
+**Seeding.** The backend creates the configured seed accounts at startup. To run the same seed by hand:
+
+```sh
+docker compose exec backend python -m src.cli seed
+```
+
+The seed never changes an existing account. It skips any email that already exists, so editing a seed password in `.env` later does not reset that password. The output shows only counts, roles and emails.
+
+**Log in.** The web UI is at <http://127.0.0.1:3000/login>. For the API, get a login JWT. The password goes through a pipe, never onto a command line (`printf` is a shell builtin):
+
+```sh
+read -rs HERON_PASSWORD    # type the password; it is not shown
+JWT=$(printf '%s' "$HERON_PASSWORD" \
+  | jq -Rs --arg email admin@example.com '{email: $email, password: .}' \
+  | curl -sf http://127.0.0.1:8000/api/v1/auth/login \
+      -H 'Content-Type: application/json' --data-binary @- \
+  | jq -r .access_token)
+unset HERON_PASSWORD
+curl -s http://127.0.0.1:8000/api/v1/auth/me -H "Authorization: Bearer $JWT"
+```
+
+`-H "Authorization: Bearer $JWT"` puts the token on curl's command line, where other local users can see it in the process list. On a shared host, write the header to a file readable only by you and pass `-H @file` instead.
+
+Every login failure returns the same `401 invalid credentials`. After 10 failed attempts for one email within 15 minutes, the login returns `429` until the oldest failure is 15 minutes old. A wrong current password on a password change counts too. The limiter is in memory: `docker compose restart backend` clears it. Existing sessions and PATs keep working during a lock.
+
+**Personal Access Tokens.** API scripts and MCP clients use a PAT instead of the short-lived login JWT. These writes need a login JWT; a PAT gets `403 login session required`:
+
+- creating or revoking your own PAT, and changing your password;
+- the `super_admin` writes: creating a user, changing a user (`PATCH`), and revoking a user's PAT.
+
+Every read, including the `super_admin` reads of users and their PATs, accepts a PAT.
+
+```sh
+PAT=$(curl -sf http://127.0.0.1:8000/api/v1/auth/tokens \
+    -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+    -d '{"name": "laptop", "expires_in_days": 30}' \
+  | jq -r .token)
+curl -s http://127.0.0.1:8000/api/v1/auth/tokens -H "Authorization: Bearer $PAT"
+```
+
+The token (`heron_pat_...`) is shown only in the create response; store it then. `expires_in_days` is 1–365 (default 90); every PAT expires. Revoke one with `curl -X DELETE http://127.0.0.1:8000/api/v1/auth/tokens/<id> -H "Authorization: Bearer $JWT"`.
+
+A password change (`POST /api/v1/auth/password`) ends every login session of that user, including the current one, and returns a new JWT. Existing PATs stay valid. A `super_admin` can reset a password or deactivate a user with `PATCH /api/v1/admin/users/<id>`; both end the user's login sessions, and deactivation also blocks every PAT. The last active `super_admin` cannot be demoted or deactivated (`409`).
+
+**MCP clients.** The MCP endpoint is `http://127.0.0.1:8000/mcp` (streamable HTTP). Configure the client with the header `Authorization: Bearer <PAT>`. A request without a valid token gets `401`. Phase 1 has one tool, `whoami`, which returns the caller's id, email and role. To check the endpoint with curl:
+
+```sh
+curl -s http://127.0.0.1:8000/mcp \
+  -H "Authorization: Bearer $PAT" \
+  -H 'Accept: application/json, text/event-stream' -H 'Content-Type: application/json' \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "curl", "version": "0"}}}'
+```
+
+The response is an `initialize` result; the `mcp-session-id` response header names the session. A session belongs to the user who opened it.
 
 ### dbt
 

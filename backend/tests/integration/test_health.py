@@ -5,10 +5,13 @@ The app runs in-process with its real lifespan and both real engines. For the
 """
 
 import socket
+from collections.abc import Iterator
+from uuid import uuid4
 
 import httpx
 import pytest
 
+from src.core.auth import AuthMethod, CurrentUser, Role, get_current_user
 from src.core.config import APP_WRITER_ROLE, MCP_READER_ROLE, load_settings
 from src.core.db import _create_engine
 from src.main import app, lifespan
@@ -24,7 +27,25 @@ def backend_env(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DB_NAME", DB_NAME)
     monkeypatch.setenv("APP_WRITER_PASSWORD", stack.passwords["app_writer"])
     monkeypatch.setenv("MCP_READER_PASSWORD", stack.passwords["mcp_reader"])
+    monkeypatch.setenv("JWT_SECRET_KEY", stack.jwt_secret_key)
+    for key, value in stack.seed_env().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("JWT_TTL_MINUTES", raising=False)
     monkeypatch.delenv("MIGRATOR_PASSWORD", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def engineer() -> Iterator[None]:
+    """Pass the details guard; the role matrix is in test_auth_api.py."""
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(
+        id=uuid4(),
+        email="engineer@example.test",
+        display_name=None,
+        role=Role.DATA_ENGINEER,
+        auth_method=AuthMethod.JWT,
+    )
+    yield
+    app.dependency_overrides.clear()
 
 
 def _closed_port() -> int:

@@ -17,6 +17,7 @@ from tests.integration.conftest import (
     APP_ROLES,
     APP_SCHEMAS,
     DBT_SCHEMAS,
+    HEAD_REVISION,
     MIGRATOR_SCHEMAS,
     PROBE_TABLE,
     SUPERUSER,
@@ -198,9 +199,9 @@ def test_app_writer_cannot_touch_alembic_version(conns, operation: str) -> None:
     assert not allowed(conns["app_writer"], sql)
 
 
-def test_migrations_are_at_baseline_head(conns) -> None:
+def test_migrations_are_at_head(conns) -> None:
     rows = conns["migrator"].execute("SELECT version_num FROM audit.alembic_version").fetchall()
-    assert rows == [("0001_baseline",)]
+    assert rows == [(HEAD_REVISION,)]
 
 
 @pytest.mark.parametrize("role", [role for role in APP_ROLES if role != "dbt_transformer"])

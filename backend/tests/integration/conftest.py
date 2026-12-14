@@ -4,25 +4,30 @@ Run from backend/:  uv run pytest -m integration
 
 The fixture builds heron-backend:latest, then brings up db and docker-proxy
 in the disposable Compose project `heron-test` (base file plus
-docker/compose.test.yml), runs `migrate`, and creates probe tables as
+docker/compose.test.yml), runs `migrate`, downgrades to the baseline and
+upgrades to head again, and creates probe tables as
 `migrator` and `dbt_transformer`. It always runs `down -v` for `heron-test`
 in teardown, also when setup fails.
 
 Safety rules (AGENTS.md):
 - The project name must be `heron-test` or start with `heron-test-`; `heron`
   (the dev project and its pgdata) is refused.
-- Every password is a fresh fake value (`test-secret-not-real-...`). The dev
-  .env is never read: Compose gets an empty --env-file, and inherited
-  variables that Compose would interpolate are removed from its environment.
+- Every password, the JWT signing key and every seed password is a fresh
+  fake value
+  (`test-secret-not-real-...`). The dev .env is never read: Compose gets an
+  empty --env-file, and inherited variables that Compose would interpolate
+  are removed from its environment.
 - Nothing prints a password, the resolved Compose config, or `docker inspect`
   output. Command failures report stderr with every fake secret redacted.
 """
 
+import asyncio
 import json
 import os
 import secrets
 import subprocess
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,10 +55,31 @@ MIGRATOR_SCHEMAS = ("auth", "config", "audit", "raw")
 DBT_SCHEMAS = ("staging", "intermediate", "mart")
 APP_SCHEMAS = MIGRATOR_SCHEMAS + DBT_SCHEMAS
 PROBE_TABLE = "it_probe"
+BASELINE_REVISION = "0001_baseline"
+HEAD_REVISION = "0002_auth_schema"
 
 # Variables Compose would interpolate from the caller's shell, where a shell
 # value beats --env-file. They are removed so only the fake values apply.
-_SCRUBBED_PREFIXES = ("COMPOSE_", "DB_", "POSTGRES_")
+_SCRUBBED_PREFIXES = ("COMPOSE_", "DB_", "POSTGRES_", "JWT_", "SEED_")
+
+# Seed accounts (spec 4.4): role -> (email variable, password variable, email).
+SEED_ACCOUNTS = {
+    "super_admin": (
+        "SEED_SUPERADMIN_EMAIL",
+        "SEED_SUPERADMIN_PASSWORD",
+        "it-superadmin@example.com",
+    ),
+    "data_engineer": (
+        "SEED_DATA_ENGINEER_EMAIL",
+        "SEED_DATA_ENGINEER_PASSWORD",
+        "it-engineer@example.com",
+    ),
+    "data_analyst": (
+        "SEED_DATA_ANALYST_EMAIL",
+        "SEED_DATA_ANALYST_PASSWORD",
+        "it-analyst@example.com",
+    ),
+}
 _SCRUBBED_SUFFIXES = ("_PASSWORD",)
 
 
@@ -76,6 +102,8 @@ class ComposeStack:
     project: str
     passwords: dict[str, str]
     superuser_password: str
+    jwt_secret_key: str
+    seed_passwords: dict[str, str]
     env_file: Path
     host: str = "127.0.0.1"
     port: int = 0
@@ -86,7 +114,20 @@ class ComposeStack:
 
     @property
     def secret_values(self) -> list[str]:
-        return [*self.passwords.values(), self.superuser_password]
+        return [
+            *self.passwords.values(),
+            self.superuser_password,
+            self.jwt_secret_key,
+            *self.seed_passwords.values(),
+        ]
+
+    def seed_env(self) -> dict[str, str]:
+        """The seed variables, as the backend service receives them."""
+        env = {}
+        for role, (email_var, password_var, email) in SEED_ACCOUNTS.items():
+            env[email_var] = email
+            env[password_var] = self.seed_passwords[role]
+        return env
 
     def network(self, key: str) -> str:
         return f"{self.project}_{key}"
@@ -160,6 +201,38 @@ class ComposeStack:
         )
 
 
+@asynccontextmanager
+async def running_lifespan[T](
+    lifespan: Callable[[T], AbstractAsyncContextManager[None]], app: T
+) -> AsyncIterator[None]:
+    """Run an app lifespan in its own task for the length of the block.
+
+    pytest-asyncio runs an async fixture's setup and teardown in different
+    tasks. The FastMCP lifespan holds anyio cancel scopes, which must exit in
+    the task that entered them, so a fixture cannot enter it directly.
+    """
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def run() -> None:
+        async with lifespan(app):
+            started.set()
+            await stop.wait()
+
+    task = asyncio.create_task(run())
+    waiter = asyncio.create_task(started.wait())
+    await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+    waiter.cancel()
+    if task.done():
+        task.result()  # re-raise a startup failure
+        raise RuntimeError("lifespan exited during startup")
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
+
+
 def _compose_environment(stack: ComposeStack) -> dict[str, str]:
     env = {
         key: value
@@ -173,10 +246,12 @@ def _compose_environment(stack: ComposeStack) -> dict[str, str]:
             "DB_HOST": "db",
             "DB_PORT": "5432",
             "DB_NAME": DB_NAME,
+            "JWT_SECRET_KEY": stack.jwt_secret_key,
         }
     )
     for role, var in ROLE_PASSWORD_VARS.items():
         env[var] = stack.passwords[role]
+    env.update(stack.seed_env())
     return env
 
 
@@ -192,6 +267,16 @@ def _create_probe_tables(stack: ComposeStack) -> None:
                 conn.execute(f"INSERT INTO {schema}.{PROBE_TABLE} DEFAULT VALUES")
 
 
+def _migration_round_trip(stack: ComposeStack) -> None:
+    """Prove every downgrade works: go back to the baseline, then to head again.
+
+    Both steps run as `migrator` in the `migrate` service. The tests then see
+    the objects as recreated, so the grant tests also cover a re-upgrade.
+    """
+    for args in (("downgrade", BASELINE_REVISION), ("upgrade", "head")):
+        stack.compose("run", "--rm", "--no-TTY", "migrate", "alembic", *args, timeout=180)
+
+
 @pytest.fixture(scope="session")
 def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ComposeStack]:
     name = project_name()
@@ -202,6 +287,8 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ComposeStack]:
         project=name,
         passwords={role: _fake_secret(role) for role in APP_ROLES},
         superuser_password=_fake_secret("postgres"),
+        jwt_secret_key=_fake_secret("jwt"),
+        seed_passwords={role: _fake_secret(f"seed-{role}") for role in SEED_ACCOUNTS},
         env_file=env_file,
     )
     test_stack._compose_env = _compose_environment(test_stack)
@@ -218,6 +305,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ComposeStack]:
             "up", "--detach", "--wait", "--wait-timeout", "120", "db", "docker-proxy"
         )
         test_stack.compose("run", "--rm", "--no-TTY", "migrate", timeout=180)
+        _migration_round_trip(test_stack)
         published = test_stack.compose("port", "db", "5432").stdout.strip()
         host, _, port = published.rpartition(":")
         if host != "127.0.0.1" or not port.isdigit():
