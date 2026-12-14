@@ -19,6 +19,7 @@ from src.core.auth import (
     get_current_user,
     get_settings,
     parse_bearer,
+    require_login_session,
     require_roles,
 )
 from src.core.config import Settings
@@ -309,6 +310,12 @@ def _app(store: FakeStore) -> FastAPI:
     ) -> dict:
         return {"role": user.role}
 
+    @app.get("/session")
+    async def session(
+        user: CurrentUser = Depends(require_login_session),  # noqa: B008
+    ) -> dict:
+        return {"method": user.auth_method}
+
     return app
 
 
@@ -354,3 +361,16 @@ def test_require_roles_rejects_unknown_or_empty_roles() -> None:
         require_roles("root")
     with pytest.raises(ValueError):
         require_roles()
+
+
+async def test_require_login_session_refuses_pats(store: FakeStore) -> None:
+    user = store.add_user()
+    token, _ = store.add_pat(user, expires_at=datetime.now(UTC) + timedelta(days=30))
+    pat = f"Bearer {token}"
+    assert (await _get(store, "/me", pat)).status_code == 200
+    refused = await _get(store, "/session", pat)
+    assert refused.status_code == 403
+    assert refused.json() == {"detail": "login session required"}
+    allowed = await _get(store, "/session", f"Bearer {_jwt(user)}")
+    assert allowed.json() == {"method": "jwt"}
+    assert (await _get(store, "/session", None)).status_code == 401

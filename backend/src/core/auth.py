@@ -34,6 +34,7 @@ from src.core.security import (
 logger = logging.getLogger(__name__)
 
 PAT_TOUCH_INTERVAL: Final = timedelta(minutes=1)
+LOGIN_SESSION_REQUIRED: Final = "login session required"
 
 
 class Role(StrEnum):
@@ -269,3 +270,17 @@ def require_roles(*roles: Role | str):
         return user
 
     return dependency
+
+
+async def require_login_session(
+    user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> CurrentUser:
+    """The current user if they hold a login JWT, else ``403``.
+
+    Guards credential management (new PATs, PAT revocation, password change),
+    so a leaked PAT cannot mint a longer-lived PAT or revoke the user's others.
+    """
+    if user.auth_method is not AuthMethod.JWT:
+        logger.info("request refused: login session required")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=LOGIN_SESSION_REQUIRED)
+    return user

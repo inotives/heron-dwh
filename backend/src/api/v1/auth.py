@@ -28,7 +28,13 @@ from src.api.v1.common import (
     revoke_token,
     set_local_password,
 )
-from src.core.auth import CurrentUser, Role, get_current_user, get_settings
+from src.core.auth import (
+    CurrentUser,
+    Role,
+    get_current_user,
+    get_settings,
+    require_login_session,
+)
 from src.core.config import Settings
 from src.core.login_limiter import LoginLimiter
 from src.core.security import (
@@ -49,6 +55,9 @@ PAT_MAX_DAYS = 365
 NO_STORE = {"Cache-Control": "no-store"}
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
+# Credential management needs a login JWT; a PAT gets 403 (IP-0002, T-0004 review).
+LoginSessionDep = Annotated[CurrentUser, Depends(require_login_session)]
+LOGIN_SESSION_RESPONSE = {403: {"description": "Login session (JWT) required; PATs are refused"}}
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 LimiterDep = Annotated[LoginLimiter, Depends(get_login_limiter)]
 
@@ -160,13 +169,14 @@ async def me(user: CurrentUserDep) -> MeResponse:
     "/password",
     responses={
         400: {"description": "Current password is wrong"},
+        **LOGIN_SESSION_RESPONSE,
         429: {"description": "Too many failed attempts"},
     },
 )
 async def change_password(
     body: PasswordChangeRequest,
     response: Response,
-    user: CurrentUserDep,
+    user: LoginSessionDep,
     engine: AppWriter,
     settings: SettingsDep,
     limiter: LimiterDep,
@@ -174,6 +184,7 @@ async def change_password(
     """Change the caller's password, end all their login sessions and return a fresh JWT.
 
     PATs keep working. Wrong current passwords count in the login limiter.
+    Only a login JWT may call this; a PAT gets ``403``.
     """
     new_password = checked_new_password(body.new_password)
     if not limiter.try_acquire(user.email):
@@ -194,8 +205,9 @@ async def change_password(
     # One value for the cut-off and the new token's iat: the verifier compares
     # whole seconds, so the fresh token is valid and older ones are not.
     now = datetime.now(UTC)
+    # Update auth.users before auth.auth_accounts, the same lock order as the
+    # admin PATCH reset, so a concurrent self change and reset cannot deadlock.
     async with engine.begin() as conn:
-        await set_local_password(conn, user.id, user.email, new_hash, now)
         await conn.execute(
             text(
                 "UPDATE auth.users SET sessions_valid_after = :now, updated_at = :now"
@@ -203,6 +215,7 @@ async def change_password(
             ),
             {"now": now, "id": user.id},
         )
+        await set_local_password(conn, user.id, user.email, new_hash, now)
     response.headers.update(NO_STORE)
     return AccessTokenResponse(**_access_token(user.id, user.role, settings, now))
 
@@ -212,9 +225,9 @@ async def list_own_tokens(user: CurrentUserDep, engine: AppWriter) -> list[Token
     return await list_tokens(engine, user.id)
 
 
-@router.post("/tokens", status_code=status.HTTP_201_CREATED)
+@router.post("/tokens", status_code=status.HTTP_201_CREATED, responses=LOGIN_SESSION_RESPONSE)
 async def create_token(
-    body: TokenCreateRequest, response: Response, user: CurrentUserDep, engine: AppWriter
+    body: TokenCreateRequest, response: Response, user: LoginSessionDep, engine: AppWriter
 ) -> TokenCreatedResponse:
     pat = generate_pat()
     expires_at = datetime.now(UTC) + timedelta(days=body.expires_in_days)
@@ -245,7 +258,7 @@ async def create_token(
 @router.delete(
     "/tokens/{token_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    responses={404: {"description": "No such token for the caller"}},
+    responses={**LOGIN_SESSION_RESPONSE, 404: {"description": "No such token for the caller"}},
 )
-async def revoke_own_token(token_id: UUID, user: CurrentUserDep, engine: AppWriter) -> None:
+async def revoke_own_token(token_id: UUID, user: LoginSessionDep, engine: AppWriter) -> None:
     await revoke_token(engine, user.id, token_id)

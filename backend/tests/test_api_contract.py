@@ -86,6 +86,18 @@ def test_expected_routes_exist() -> None:
     }
 
 
+def test_credential_management_documents_login_session_403() -> None:
+    paths = app.openapi()["paths"]
+    for path, method in (
+        ("/api/v1/auth/password", "post"),
+        ("/api/v1/auth/tokens", "post"),
+        ("/api/v1/auth/tokens/{token_id}", "delete"),
+    ):
+        assert "403" in paths[path][method]["responses"], (path, method)
+    assert "403" not in paths["/api/v1/auth/tokens"]["get"]["responses"]
+    assert "403" not in paths["/api/v1/auth/me"]["get"]["responses"]
+
+
 @pytest.fixture
 async def client():
     app.state.databases = SimpleNamespace(app_writer=None)

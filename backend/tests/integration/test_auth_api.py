@@ -357,6 +357,76 @@ async def test_pat_create_list_and_revoke(api: Api, caplog) -> None:
     assert hash_pat(token) not in caplog.text
 
 
+async def test_pat_cannot_manage_credentials(api: Api) -> None:
+    user_id, email, password = await api.create_user()
+    jwt = bearer(await api.token(email, password))
+    created = await api.create_pat(jwt)
+    pat = bearer(created["token"])
+    other = await api.create_pat(jwt, name="other")
+
+    def state() -> list[tuple]:
+        return api.sql(
+            "SELECT u.sessions_valid_after, u.updated_at, a.password_hash, a.updated_at,"
+            " (SELECT array_agg((t.id, t.revoked_at) ORDER BY t.id)"
+            " FROM auth.personal_access_tokens t WHERE t.user_id = u.id)"
+            " FROM auth.users u JOIN auth.auth_accounts a ON a.user_id = u.id"
+            " WHERE u.id = %s",
+            (user_id,),
+        )
+
+    before = state()
+    refused = [
+        await api.client.post("/api/v1/auth/tokens", json={"name": "minted"}, headers=pat),
+        await api.client.post("/api/v1/auth/tokens", json={}, headers=pat),  # 403 before 422
+        await api.client.delete(f"/api/v1/auth/tokens/{other['id']}", headers=pat),
+        await api.client.delete(f"/api/v1/auth/tokens/{created['id']}", headers=pat),
+        await api.client.post(
+            "/api/v1/auth/password",
+            json={"current_password": password, "new_password": _password()},
+            headers=pat,
+        ),
+        await api.client.post(
+            "/api/v1/auth/password",
+            json={"current_password": _password(), "new_password": _password()},
+            headers=pat,
+        ),
+    ]
+    for response in refused:
+        assert response.status_code == 403
+        assert response.json() == {"detail": "login session required"}
+    assert state() == before
+    assert len(app.state.login_limiter) == 0
+    for path in ("/api/v1/auth/me", "/api/v1/auth/tokens"):
+        assert (await api.client.get(path, headers=pat)).status_code == 200
+    assert (await api.login(email, password)).status_code == 200
+
+    # A super_admin PAT keeps admin access.
+    admin_created = await api.create_pat(await api.seed_headers("super_admin"))
+    admin_pat = bearer(admin_created["token"])
+    users = await api.client.get("/api/v1/admin/users", headers=admin_pat)
+    assert users.status_code == 200
+    tokens = await api.client.get(f"/api/v1/admin/users/{user_id}/tokens", headers=admin_pat)
+    assert tokens.status_code == 200
+    minted = await api.client.post("/api/v1/auth/tokens", json={}, headers=admin_pat)
+    assert minted.status_code == 403
+    api.sql("DELETE FROM auth.personal_access_tokens WHERE id = %s", (admin_created["id"],))
+
+
+async def test_credential_management_checks_auth_before_body(api: Api) -> None:
+    calls = [
+        ("POST", "/api/v1/auth/tokens", {}),
+        ("POST", "/api/v1/auth/tokens", {"name": "x", "expires_in_days": 0}),
+        ("DELETE", "/api/v1/auth/tokens/not-a-uuid", None),
+        ("POST", "/api/v1/auth/password", {}),
+    ]
+    for headers in ({}, bearer("not-a-token"), bearer("heron_pat_not-a-real-token")):
+        for method, path, body in calls:
+            response = await _call(api, method, path, body, headers)
+            assert response.status_code == 401, (method, path)
+            assert response.json() == INVALID
+            assert response.headers["www-authenticate"] == "Bearer"
+
+
 async def test_admin_lists_and_revokes_user_pat(api: Api) -> None:
     user_id, email, password = await api.create_user()
     headers = bearer(await api.token(email, password))
@@ -504,6 +574,75 @@ async def test_admin_password_reset_ends_sessions_but_not_pats(api: Api) -> None
     assert (await api.login(email, password)).status_code == 401
     assert (await api.login(email, new_password)).status_code == 200
     _assert_no_secret(api, response.text, new_password)
+
+
+async def test_self_password_change_locks_users_before_accounts(api: Api) -> None:
+    """While ``auth.users`` is locked, the change waits without holding ``auth_accounts``."""
+    user_id, email, password = await api.create_user()
+    headers = bearer(await api.token(email, password))
+    with api.stack.connect("app_writer") as holder, api.stack.connect("app_writer") as probe:
+        holder.execute("SELECT 1 FROM auth.users WHERE id = %s FOR UPDATE", (user_id,))
+        change = asyncio.create_task(
+            api.client.post(
+                "/api/v1/auth/password",
+                json={"current_password": password, "new_password": _password()},
+                headers=headers,
+            )
+        )
+        try:
+            for _ in range(200):  # wait until the change blocks on a row lock
+                await asyncio.sleep(0.05)
+                waiting = probe.execute(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+                ).fetchone()[0]
+                probe.rollback()
+                if waiting:
+                    break
+            assert waiting == 1
+            # The old order (auth_accounts first) would make this NOWAIT fail.
+            probe.execute(
+                "SELECT 1 FROM auth.auth_accounts WHERE user_id = %s FOR UPDATE NOWAIT",
+                (user_id,),
+            )
+            probe.rollback()
+        finally:
+            holder.rollback()
+        response = await change
+    assert response.status_code == 200
+
+
+async def test_concurrent_self_change_and_admin_reset_do_not_deadlock(api: Api) -> None:
+    user_id, email, password = await api.create_user()
+    admin = await api.seed_headers("super_admin")
+    for _ in range(5):
+        headers = bearer(await api.token(email, password))
+        self_password, admin_password = _password(), _password()
+        responses = await asyncio.gather(
+            api.client.post(
+                "/api/v1/auth/password",
+                json={"current_password": password, "new_password": self_password},
+                headers=headers,
+            ),
+            api.client.patch(
+                f"/api/v1/admin/users/{user_id}",
+                json={"password": admin_password},
+                headers=admin,
+            ),
+        )
+        self_code, admin_code = (r.status_code for r in responses)
+        # The reset always succeeds. The self change succeeds; or it gets 401
+        # when the reset committed before its JWT was checked, or 400 when the
+        # reset committed before its current password was checked.
+        assert admin_code == 200
+        assert self_code in (200, 400, 401)
+        works = [
+            candidate
+            for candidate in (self_password, admin_password)
+            if (await api.login(email, candidate)).status_code == 200
+        ]
+        assert len(works) == 1  # one of the two passwords wins
+        password = works[0]
 
 
 # --- User administration -----------------------------------------------------

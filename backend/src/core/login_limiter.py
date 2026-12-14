@@ -11,7 +11,9 @@ clears the email's failures.
 
 Memory is bounded: each email keeps at most ``max_failures`` timestamps, and
 at most ``max_emails`` emails are tracked. When the table is full, expired
-entries are dropped first, then the least recently updated email.
+entries are dropped first, then the least recently updated unlocked email. A
+locked email is evicted only when every tracked email is locked, so a flood
+of new emails cannot easily lift a lock.
 """
 
 import time
@@ -76,5 +78,16 @@ class LoginLimiter:
             return
         for key in [k for k, v in self._failures.items() if now - v[-1] >= self._window]:
             del self._failures[key]
+        excess = len(self._failures) - self._max_emails + 1
+        if excess <= 0:
+            return
+        # Oldest first, unlocked before locked.
+        unlocked = [k for k, v in self._failures.items() if not self._is_locked(v, now)]
+        for key in unlocked[:excess]:
+            del self._failures[key]
         while len(self._failures) >= self._max_emails:
             self._failures.popitem(last=False)
+
+    def _is_locked(self, failures: deque[float], now: float) -> bool:
+        recent = sum(1 for t in failures if now - t < self._window)
+        return recent >= self._max_failures
