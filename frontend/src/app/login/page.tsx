@@ -32,7 +32,9 @@ async function BackendStatusBadge() {
   );
 }
 
-async function LoginError({ searchParams }: { searchParams: PageProps<"/login">["searchParams"] }) {
+type SearchParams = Promise<Record<string, string | string[] | undefined>>;
+
+async function LoginError({ searchParams }: { searchParams: SearchParams }) {
   const { error } = await searchParams;
   const message = typeof error === "string" ? errorMessages[error] : undefined;
   if (!message) {
@@ -48,7 +50,7 @@ async function LoginError({ searchParams }: { searchParams: PageProps<"/login">[
 const inputClass =
   "h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50";
 
-export default function LoginPage({ searchParams }: PageProps<"/login">) {
+export default function LoginPage({ searchParams }: { searchParams: SearchParams }) {
   return (
     <main className="flex flex-1 items-center justify-center p-8">
       <Card className="w-full max-w-md">
