@@ -78,3 +78,14 @@ def test_config_uses_fake_test_values_not_dev_env(stack, environments) -> None:
     assert mismatched == []
     superuser_matches = env.get("POSTGRES_PASSWORD") == stack.superuser_password
     assert superuser_matches
+
+
+def test_only_backend_holds_the_jwt_signing_key(stack, environments) -> None:
+    holders = sorted(
+        name
+        for name, env in environments.items()
+        if "JWT_SECRET_KEY" in env or stack.jwt_secret_key in env.values()
+    )
+    assert holders == ["backend"]
+    key_matches = environments["backend"]["JWT_SECRET_KEY"] == stack.jwt_secret_key
+    assert key_matches

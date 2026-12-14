@@ -51,6 +51,8 @@ def _create_engine(settings: Settings, role: str) -> AsyncEngine:
     engine = create_async_engine(
         build_url(settings, role),
         pool_pre_ping=True,
+        # Keep bound values (password hashes, token data) out of error text.
+        hide_parameters=True,
         pool_size=5,
         max_overflow=5,
         pool_timeout=CONNECT_TIMEOUT_SECONDS,

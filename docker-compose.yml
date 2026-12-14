@@ -102,6 +102,8 @@ services:
       DB_NAME: ${DB_NAME:-heron}
       APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD:?APP_WRITER_PASSWORD is required}
       MCP_READER_PASSWORD: ${MCP_READER_PASSWORD:?MCP_READER_PASSWORD is required}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-60}
       DOCKER_HOST: tcp://docker-proxy:2375
     networks:
       - data

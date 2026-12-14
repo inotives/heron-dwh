@@ -24,6 +24,8 @@ def backend_env(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DB_NAME", DB_NAME)
     monkeypatch.setenv("APP_WRITER_PASSWORD", stack.passwords["app_writer"])
     monkeypatch.setenv("MCP_READER_PASSWORD", stack.passwords["mcp_reader"])
+    monkeypatch.setenv("JWT_SECRET_KEY", stack.jwt_secret_key)
+    monkeypatch.delenv("JWT_TTL_MINUTES", raising=False)
     monkeypatch.delenv("MIGRATOR_PASSWORD", raising=False)
 
 

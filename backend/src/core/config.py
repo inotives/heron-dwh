@@ -15,6 +15,9 @@ from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PLACEHOLDER_SECRET: Final = "change-me"  # noqa: S105 - the .env.example placeholder, not a secret
+# HS256 signing key minimum (IP-0002). RFC 7518 asks for a key of at least
+# the hash size, 256 bits.
+JWT_SECRET_MIN_LENGTH: Final = 32
 
 # Role names are fixed in code; only their passwords come from the environment.
 APP_WRITER_ROLE: Final = "app_writer"
@@ -42,7 +45,11 @@ class Settings(BaseSettings):
     app_writer_password: SecretStr
     mcp_reader_password: SecretStr
 
-    @field_validator("app_writer_password", "mcp_reader_password")
+    # Login JWT signing key (HS256) and lifetime (spec 4.2).
+    jwt_secret_key: SecretStr
+    jwt_ttl_minutes: int = Field(default=60, ge=1, le=1440)
+
+    @field_validator("app_writer_password", "mcp_reader_password", "jwt_secret_key")
     @classmethod
     def _reject_empty_or_placeholder(cls, value: SecretStr) -> SecretStr:
         raw = value.get_secret_value().strip()
@@ -50,6 +57,13 @@ class Settings(BaseSettings):
             raise ValueError("is empty")
         if raw == PLACEHOLDER_SECRET:
             raise ValueError("is still the change-me placeholder")
+        return value
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def _require_long_signing_key(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value().strip()) < JWT_SECRET_MIN_LENGTH:
+            raise ValueError(f"is shorter than {JWT_SECRET_MIN_LENGTH} characters")
         return value
 
 

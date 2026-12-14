@@ -26,6 +26,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.error("startup aborted: %s", exc)
         raise SystemExit(1) from None
     databases = Databases(settings)
+    app.state.settings = settings
     app.state.databases = databases
     try:
         yield
