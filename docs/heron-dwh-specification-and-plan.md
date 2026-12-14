@@ -292,7 +292,7 @@ heron-dwh/
 | Phase | Name | Status | Target Focus | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | Monorepo Scaffolding & Infrastructure Baseline | `Completed` | Docker Compose, Postgres RBAC, `uv`, `dbt`, Next.js shell | Accepted 2026-12-13 (PR #2) |
-| **Phase 1** | Core Auth, Extensible Identity & Application RBAC | `Completed` | Bearer auth, `users`/`auth_accounts`, 3 roles, seed users, `/mcp` auth | Accepted 2026-12-14 (IP-0002) |
+| **Phase 1** | Core Auth, Extensible Identity & Application RBAC | `Completed` | Bearer auth, `users`/`auth_accounts`, 3 roles, seed users, `/mcp` auth | Accepted 2026-12-14 (IP-0002, PR #11) |
 | **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Not Started` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | — |
 | **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Not Started` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | — |
 | **Phase 4** | Unified Domain REST API & FastMCP Agent Server | `Not Started` | `mcp_reader` repos, domain REST endpoints, FastMCP tools | — |
@@ -344,7 +344,7 @@ heron-dwh/
   * A revoked or expired PAT is rejected with `401`; a PAT of a deactivated user is rejected.
   * Integration tests cover auth, role enforcement, and idempotent seeding.
   * No token is readable from browser JavaScript (`document.cookie`, `localStorage`); a cross-origin mutating request to the Next.js proxy is rejected.
-* **Completion note (2026-12-14):** Accepted by the human (IP-0002). Every Exit Criterion was verified after the final change: the integration suite (487 tests, including `test_phase1_exit_criteria.py`) passes against the full stack started in a disposable Compose project; unit tests (198), ruff, `dbt parse`, eslint, `tsc --noEmit` and `pnpm build` pass; gitleaks finds no secrets in the history. Decisions D21–D28 were added during the phase, including login-session-only credential management and admin writes (D24) and MCP sessions bound to the user (D28). Follow-ups: BL-0005, BL-0009, BL-0010, BL-0011.
+* **Completion note (2026-12-14):** Accepted by the human (IP-0002, PR #11). Every Exit Criterion was verified after the final change: the integration suite (487 tests, including `test_phase1_exit_criteria.py`) passes against the full stack started in a disposable Compose project; unit tests (198), ruff, `dbt parse`, eslint, `tsc --noEmit` and `pnpm build` pass; gitleaks finds no secrets in the history. Decisions D21–D28 were added during the phase, including login-session-only credential management and admin writes (D24) and MCP sessions bound to the user (D28). Follow-ups: BL-0005, BL-0009, BL-0010, BL-0011.
 
 ---
 
