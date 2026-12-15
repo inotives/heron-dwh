@@ -8,6 +8,7 @@ Passwords and tokens are generated per run and never printed.
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -117,6 +118,13 @@ def bearer(token: str) -> dict[str, str]:
 
 @pytest.fixture
 async def api(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Api]:
+    async with open_api(stack, monkeypatch) as opened:
+        yield opened
+
+
+@asynccontextmanager
+async def open_api(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Api]:
+    """Run the app in-process against the test database; shared with other API tests."""
     monkeypatch.setenv("DB_HOST", stack.host)
     monkeypatch.setenv("DB_PORT", str(stack.port))
     monkeypatch.setenv("DB_NAME", DB_NAME)

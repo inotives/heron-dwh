@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from src.api.v1 import admin, auth
+from src.api.v1 import admin, assets, auth
 from src.api.v1.common import require_data_engineer
 from src.core.config import SettingsError, load_settings
 from src.core.db import Databases
@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="heron-dwh backend", version="0.1.0", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(admin.router)
+app.include_router(assets.router)
 app.router.routes.append(mcp_route)  # /mcp, behind the Bearer verifier
 
 
