@@ -6,8 +6,13 @@ docker-proxy; the worker calls the stub vendor over egress and writes to raw
 as ingest_writer. The tests read results through the API, the database (as
 ingest_writer and app_writer) and the Docker CLI.
 
+Since IP-0004 (D-o) a coingecko run fetches the two catalogue endpoints, not
+per-asset market charts, so tests pick the stub's answer through its control
+port (`_stub_mode`) instead of special coin ids. The skipped-mapping check
+moved to `test_worker_db.py`.
+
 Acceptance check -> test:
-- trigger to cleanup, deactivated mapping skipped: `test_trigger_runs_a_worker_end_to_end`
+- trigger to cleanup: `test_trigger_runs_a_worker_end_to_end`
 - failing vendor: `test_failing_vendor_fails_the_job_and_writes_nothing`
 - 409 for an active job, live worker inspection: `test_live_worker_is_hardened_and_overlap_gets_409`
 - 409 without mappings: `test_no_active_mappings_gets_409_without_a_container`
@@ -16,9 +21,8 @@ Acceptance check -> test:
 - no secret in job logs, API responses or backend logs: `test_no_secret_anywhere` (last)
 
 Docker inspect output is parsed in memory and never printed (AGENTS.md).
-Assets made here use symbols starting with `IT2-` and are removed at module
-end, with the module's manual job runs; raw rows stay (append-only) and the
-session teardown drops the volume.
+The module's manual job runs are removed at module end; raw rows stay
+(append-only) and the session teardown drops the volume.
 """
 
 import json
@@ -27,7 +31,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -46,6 +50,7 @@ ISSUED: list[str] = []  # every login JWT issued here, also searched for
 class Live:
     stack: ComposeStack
     base_url: str = ""
+    stub_url: str = ""
     tokens: dict[str, str] = field(default_factory=dict)
 
     def __repr__(self) -> str:  # never show tokens
@@ -125,53 +130,40 @@ def _inspect(container_id: str) -> dict:
     return json.loads(_docker("inspect", container_id))[0]
 
 
-def _raw_rows(stack: ComposeStack, batch_id: str) -> list[tuple]:
+CATALOGUE_TABLES = ("coingecko_coins", "coingecko_asset_platforms")
+
+
+def _raw_rows(stack: ComposeStack, batch_id: str) -> dict[str, list]:
+    """The run's catalogue payloads per raw table (empty list: no row)."""
     with stack.connect("ingest_writer") as conn:
-        return conn.execute(
-            "SELECT asset_id, external_id FROM raw.coingecko_market_chart WHERE batch_id = %s",
-            (batch_id,),
-        ).fetchall()
+        return {
+            table: [
+                row[0]
+                for row in conn.execute(
+                    f"SELECT payload FROM raw.{table} WHERE batch_id = %s",  # noqa: S608
+                    (batch_id,),
+                )
+            ]
+            for table in CATALOGUE_TABLES
+        }
 
 
-def _active_coingecko(stack: ComposeStack) -> set[tuple[UUID, str]]:
-    with stack.connect("app_writer") as conn:
-        rows = conn.execute(
-            "SELECT m.asset_id, m.external_id FROM config.asset_source_mappings m"
-            " JOIN config.tracked_assets a ON a.id = m.asset_id"
-            " WHERE m.source_name = 'coingecko' AND m.is_active AND a.is_active"
-        ).fetchall()
-    return set(rows)
+NO_ROWS = {table: [] for table in CATALOGUE_TABLES}
 
 
 @contextmanager
-def _assets(stack: ComposeStack, *mappings: tuple[str, bool, bool]) -> Iterator[list[UUID]]:
-    """Temporary coingecko assets: (external_id, asset active, mapping active)."""
-    ids = []
-    with stack.connect("app_writer") as conn:
-        for external_id, asset_active, mapping_active in mappings:
-            asset_id = conn.execute(
-                "INSERT INTO config.tracked_assets (symbol, name, asset_class, is_active)"
-                " VALUES (%s, 'Stub asset', 'crypto', %s) RETURNING id",
-                (f"IT2-{uuid4().hex[:8].upper()}", asset_active),
-            ).fetchone()[0]
-            conn.execute(
-                "INSERT INTO config.asset_source_mappings"
-                " (asset_id, source_name, external_id, is_active)"
-                " VALUES (%s, 'coingecko', %s, %s)",
-                (asset_id, f"{external_id}-{uuid4().hex[:6]}", mapping_active),
-            )
-            ids.append(asset_id)
-        conn.commit()
+def _stub_mode(live: Live, mode: str, seconds: float = 0) -> Iterator[None]:
+    """Make the stub vendor answer every request in `mode`, then reset it to ok."""
+
+    def post(body: dict) -> None:
+        response = httpx.post(f"{live.stub_url}/mode", json=body, timeout=10)
+        assert response.status_code == 200
+
+    post({"mode": mode, "seconds": seconds})
     try:
-        yield ids
+        yield
     finally:
-        with stack.connect("app_writer") as conn:
-            conn.execute(
-                "UPDATE config.asset_source_mappings SET is_active = false"
-                " WHERE asset_id = ANY(%s)",
-                (ids,),
-            )
-            conn.commit()
+        post({"mode": "ok"})
 
 
 @pytest.fixture(scope="module")
@@ -184,14 +176,11 @@ def live(stack: ComposeStack) -> Iterator[Live]:
         stack.compose("up", "--detach", "--wait", "--wait-timeout", "120", "backend", timeout=300)
         opened = Live(stack=stack)
         opened.refresh()
+        control = stack.compose("--profile", "stub", "port", "stub-vendor", "8081")
+        opened.stub_url = f"http://{control.stdout.strip()}"
         yield opened
     finally:
         with stack.connect("app_writer") as conn:
-            conn.execute(
-                "DELETE FROM config.asset_source_mappings WHERE asset_id IN"
-                " (SELECT id FROM config.tracked_assets WHERE symbol LIKE 'IT2-%')"
-            )
-            conn.execute("DELETE FROM config.tracked_assets WHERE symbol LIKE 'IT2-%'")
             # Manual jobs here reference the seed users (triggered_by), and
             # test_user_seed deletes and re-creates those users later.
             conn.execute("DELETE FROM audit.job_runs WHERE trigger_type = 'manual'")
@@ -209,20 +198,21 @@ def live(stack: ComposeStack) -> Iterator[Live]:
 
 
 def test_trigger_runs_a_worker_end_to_end(live: Live, stack: ComposeStack) -> None:
-    with _assets(
-        stack, ("probe-inactive-mapping", True, False), ("probe-inactive-asset", False, True)
-    ) as skipped:
-        expected = _active_coingecko(stack)
-        response = live.trigger(days=5)
-        assert response.status_code == 202
-        job_id = response.json()["id"]
-        job = live.wait(job_id)
+    response = live.trigger(days=5)
+    assert response.status_code == 202
+    job_id = response.json()["id"]
+    job = live.wait(job_id)
     assert (job["status"], job["failure_reason"], job["exit_code"]) == ("SUCCESS", None, 0)
     assert job["trigger_type"] == "manual" and job["days"] == 5
-    assert job["result"]["rows_written"] == len(expected)
-    rows = _raw_rows(stack, job_id)
-    assert set(rows) == expected  # one row per active mapping, with the run's batch_id
-    assert not {asset for asset, _ in rows} & set(skipped)
+    assert job["result"]["rows_written"] == 2
+    assert job["result"]["assets"] == []
+    assert [(c["table"], c["status"], c["rows"]) for c in job["result"]["catalogues"]] == [
+        ("coingecko_coins", "loaded", 3),
+        ("coingecko_asset_platforms", "loaded", 2),
+    ]
+    rows = _raw_rows(stack, job_id)  # one row per endpoint, with the run's batch_id
+    assert [len(payloads) for payloads in rows.values()] == [1, 1]
+    assert [len(rows[table][0]) for table in CATALOGUE_TABLES] == [3, 2]
     logs = live.request("GET", f"/api/v1/jobs/{job_id}/logs").json()["lines"]
     assert logs and logs[-1]["stream"] == "stdout"
     assert json.loads(logs[-1]["line"])["heron_result"] == 1
@@ -230,7 +220,7 @@ def test_trigger_runs_a_worker_end_to_end(live: Live, stack: ComposeStack) -> No
 
 
 def test_failing_vendor_fails_the_job_and_writes_nothing(live: Live, stack: ComposeStack) -> None:
-    with _assets(stack, ("stub-error", True, True)):
+    with _stub_mode(live, "error"):
         response = live.trigger(days=2)
         assert response.status_code == 202
         job = live.wait(response.json()["id"])
@@ -240,12 +230,12 @@ def test_failing_vendor_fails_the_job_and_writes_nothing(live: Live, stack: Comp
         1,
     )
     assert job["result"]["error"] == "vendor_unavailable"
-    assert _raw_rows(stack, job["id"]) == []
+    assert _raw_rows(stack, job["id"]) == NO_ROWS
     assert _containers(job["id"]) == []
 
 
 def test_live_worker_is_hardened_and_overlap_gets_409(live: Live, stack: ComposeStack) -> None:
-    with _assets(stack, ("stub-slow-20", True, True)):
+    with _stub_mode(live, "slow", 20):
         response = live.trigger(days=2)
         assert response.status_code == 202
         job_id = response.json()["id"]
@@ -337,17 +327,15 @@ def test_analyst_gets_403_on_trigger_and_jobs(live: Live) -> None:
 
 
 def test_restart_reattaches_a_running_worker(live: Live, stack: ComposeStack) -> None:
-    slow = [(f"stub-slow-25-{n}", True, True) for n in range(3)]  # about 80 s of work
-    with _assets(stack, *slow):
+    # Two requests of 25 s each (under the 30 s client timeout): about 52 s.
+    with _stub_mode(live, "slow", 25):
         job_id = live.trigger(days=2).json()["id"]
         live.wait(job_id, {"RUNNING"})
         live.restart_backend()
         assert live.job(job_id)["status"] == "RUNNING"
         job = live.wait(job_id)
-    assert (job["status"], job["result"]["rows_written"]) == (
-        "SUCCESS",
-        len(_raw_rows(stack, job_id)),
-    )
+    assert (job["status"], job["result"]["rows_written"]) == ("SUCCESS", 2)
+    assert [len(payloads) for payloads in _raw_rows(stack, job_id).values()] == [1, 1]
     assert _containers(job_id) == []
     # Lines are not stored twice after the re-attach.
     seqs = [
@@ -357,7 +345,7 @@ def test_restart_reattaches_a_running_worker(live: Live, stack: ComposeStack) ->
 
 
 def test_restart_finalizes_a_worker_that_exited_while_down(live: Live, stack: ComposeStack) -> None:
-    with _assets(stack, ("stub-slow-10", True, True)):
+    with _stub_mode(live, "slow", 10):
         job_id = live.trigger(days=2).json()["id"]
         live.wait(job_id, {"RUNNING"})
 
@@ -370,12 +358,13 @@ def test_restart_finalizes_a_worker_that_exited_while_down(live: Live, stack: Co
         live.restart_backend(between=wait_for_exit)
         job = live.wait(job_id)
     assert (job["status"], job["exit_code"]) == ("SUCCESS", 0)  # the real outcome
-    assert job["result"]["rows_written"] == len(_raw_rows(stack, job_id)) > 0
+    assert job["result"]["rows_written"] == 2
+    assert [len(payloads) for payloads in _raw_rows(stack, job_id).values()] == [1, 1]
     assert _containers(job_id) == []
 
 
 def test_restart_fails_a_job_whose_container_is_gone(live: Live, stack: ComposeStack) -> None:
-    with _assets(stack, ("stub-slow-20", True, True)):
+    with _stub_mode(live, "slow", 20):
         job_id = live.trigger(days=2).json()["id"]
         live.wait(job_id, {"RUNNING"})
         live.restart_backend(between=lambda: _docker("rm", "--force", _containers(job_id)[0]))
@@ -384,7 +373,7 @@ def test_restart_fails_a_job_whose_container_is_gone(live: Live, stack: ComposeS
         "FAILED",
         "orchestrator_restarted_or_container_lost",
     )
-    assert _raw_rows(stack, job_id) == []
+    assert _raw_rows(stack, job_id) == NO_ROWS
 
 
 def test_no_secret_anywhere(live: Live, stack: ComposeStack) -> None:

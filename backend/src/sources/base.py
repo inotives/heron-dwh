@@ -1,8 +1,16 @@
-"""The ingestion source contract: ``fetch()``, ``validate()``, ``load_raw()`` (D13, D17).
+"""The ingestion source contracts (D13, D17).
 
-A source fetches one asset's daily history from its vendor, checks the shape,
-and appends one raw row per asset per run (IP-0003). The worker drives the
-sources; it fetches and validates every asset before it loads any row, and it
+Two kinds of source:
+
+- ``BaseSource`` (per asset): ``fetch()``, ``validate()``, ``load_raw()``. It
+  fetches one asset's daily history and appends one raw row per asset per run
+  (IP-0003). ``yahoo_finance`` is one.
+- ``CatalogueSource`` (per endpoint): ``fetch_catalogues()``,
+  ``validate_catalogue()``, ``load_catalogues()``. It fetches whole vendor
+  catalogues that do not depend on tracked assets and appends one raw row per
+  endpoint per run (IP-0004 D-o). ``coingecko`` is one.
+
+The worker fetches and validates everything before it loads any row, and it
 loads all rows of a run in one transaction (all-or-nothing).
 
 Errors carry a fixed ``code`` and never the vendor's error text, a URL or a
@@ -194,4 +202,60 @@ class BaseSource(ABC):
                 for record in records
             ],
         )
+        return len(records)
+
+
+@dataclass(frozen=True)
+class CatalogueRecord:
+    """One raw row: one endpoint's whole response in this run."""
+
+    raw_table: str
+    request_params: dict[str, Any]
+    payload: list[Any]
+    rows: int = 0
+    nul_stripped: int = 0
+
+
+class CatalogueSource(ABC):
+    """One vendor whose run fetches fixed catalogue endpoints, not assets.
+
+    Subclasses set ``name`` and ``raw_tables`` (every table a record may name)
+    and implement ``fetch_catalogues()`` and ``validate_catalogue()``;
+    ``load_catalogues()`` is shared.
+    """
+
+    name: ClassVar[SourceName]
+    raw_tables: ClassVar[tuple[str, ...]]
+
+    @abstractmethod
+    def fetch_catalogues(self) -> list[CatalogueRecord]:
+        """Fetch every catalogue of the source. Raise ``SourceError`` on failure."""
+
+    @abstractmethod
+    def validate_catalogue(self, record: CatalogueRecord) -> CatalogueRecord:
+        """Check one payload; return the record with ``rows`` set."""
+
+    def close(self) -> None:  # noqa: B027 - optional hook
+        """Release vendor clients."""
+
+    async def load_catalogues(
+        self, conn: AsyncConnection, batch_id: UUID, records: Sequence[CatalogueRecord]
+    ) -> int:
+        """Append one row per record to ``raw.<raw_table>`` in the caller's transaction."""
+        for record in records:
+            if record.raw_table not in self.raw_tables:
+                raise ValueError("unknown catalogue table")
+            # raw_table is one of the class's constants (checked above), never input.
+            await conn.execute(
+                text(
+                    f"INSERT INTO raw.{record.raw_table}"  # noqa: S608
+                    " (batch_id, request_params, payload)"
+                    " VALUES (:batch_id, CAST(:request_params AS jsonb), CAST(:payload AS jsonb))"
+                ),
+                {
+                    "batch_id": batch_id,
+                    "request_params": json.dumps(record.request_params, allow_nan=False),
+                    "payload": json.dumps(record.payload, allow_nan=False),
+                },
+            )
         return len(records)

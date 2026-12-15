@@ -104,8 +104,10 @@ async def trigger(
     user: Annotated[CurrentUser, Depends(require_data_engineer)],
     body: Annotated[TriggerRequest | None, Body()] = None,
 ) -> JobResponse:
-    """Start one ingestion run. ``409`` if the source has an active job or no
-    active mapping; ``503`` while Docker or the coordinator lock is unavailable."""
+    """Start one ingestion run. ``409`` if the source has an active job, or if a
+    per-asset source (``yahoo_finance``) has no active mapping; a catalogue
+    source (``coingecko``) needs none. ``503`` while Docker or the coordinator
+    lock is unavailable."""
     days = body.days if body is not None else None
     try:
         job_id = await orchestrator.submit(source, "manual", user.id, days)

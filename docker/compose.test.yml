@@ -71,14 +71,16 @@ services:
 
   # Stub CoinGecko for the end-to-end ingestion tests (IP-0003 T-0007). On
   # egress only, like the real vendor; starting it makes Compose create the
-  # project's egress network. Holds no credentials.
+  # project's egress network. Holds no credentials. Its control port (8081,
+  # IP-0004 T-0004) sets the answer mode; it is published only on a random
+  # 127.0.0.1 port for the tests on the host.
   stub-vendor:
     profiles: ["stub"]
     image: heron-backend:latest
     pull_policy: never
     command: ["python", "/stub/stub_vendor.py"]
-    environment:
-      STUB_SLOW_SECONDS: "20"
+    ports:
+      - "127.0.0.1::8081"
     volumes:
       - ./backend/tests/integration/stub_vendor.py:/stub/stub_vendor.py:ro
     networks:

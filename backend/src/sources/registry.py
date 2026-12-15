@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from src.sources import SourceName
-from src.sources.base import BaseSource
+from src.sources.base import BaseSource, CatalogueSource
 from src.sources.coingecko.connector import DEFAULT_BASE_URL, CoinGeckoSource
 from src.sources.yahoo_finance.connector import YahooFinanceSource
 
@@ -23,19 +23,22 @@ class SourceOptions:
     coingecko_base_url: str = ""
 
 
-def _coingecko(options: SourceOptions) -> BaseSource:
+Source = BaseSource | CatalogueSource
+
+
+def _coingecko(options: SourceOptions) -> Source:
     return CoinGeckoSource(
         api_key=options.coingecko_api_key,
         base_url=options.coingecko_base_url or DEFAULT_BASE_URL,
     )
 
 
-def _yahoo_finance(options: SourceOptions) -> BaseSource:
+def _yahoo_finance(options: SourceOptions) -> Source:
     return YahooFinanceSource()
 
 
 class SourceRegistry:
-    _factories: ClassVar[dict[SourceName, Callable[[SourceOptions], BaseSource]]] = {
+    _factories: ClassVar[dict[SourceName, Callable[[SourceOptions], Source]]] = {
         SourceName.COINGECKO: _coingecko,
         SourceName.YAHOO_FINANCE: _yahoo_finance,
     }
@@ -45,12 +48,12 @@ class SourceRegistry:
         return list(cls._factories)
 
     @classmethod
-    def create(cls, name: SourceName, options: SourceOptions) -> BaseSource:
+    def create(cls, name: SourceName, options: SourceOptions) -> Source:
         return cls._factories[name](options)
 
     @classmethod
-    def raw_table(cls, name: SourceName) -> str:
+    def connector(cls, name: SourceName) -> type[Source]:
         return {
-            SourceName.COINGECKO: CoinGeckoSource.raw_table,
-            SourceName.YAHOO_FINANCE: YahooFinanceSource.raw_table,
+            SourceName.COINGECKO: CoinGeckoSource,
+            SourceName.YAHOO_FINANCE: YahooFinanceSource,
         }[name]

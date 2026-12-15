@@ -11,3 +11,9 @@ from enum import StrEnum
 class SourceName(StrEnum):
     COINGECKO = "coingecko"
     YAHOO_FINANCE = "yahoo_finance"
+
+
+# Sources whose run fetches whole vendor catalogues instead of tracked assets
+# (IP-0004 D-o). Their runs need no asset mapping, so a trigger never gets
+# "no active mappings". SourceRegistry checks this matches the connectors.
+CATALOGUE_SOURCES: frozenset[SourceName] = frozenset({SourceName.COINGECKO})

@@ -14,7 +14,9 @@ environment and nothing else:
 A run is all-or-nothing (IP-0003): the worker fetches and validates every
 active asset first, stops at the first failure, and inserts all rows in one
 transaction only when every asset succeeded. A source with no active mappings
-ends ``success`` with 0 rows.
+ends ``success`` with 0 rows. A catalogue source (``coingecko``, IP-0004 D-o)
+fetches its fixed endpoints instead of assets, under the same rule, and
+reports one outcome per raw table under ``catalogues``.
 
 Output contract: logs go to stderr, and only from the project's own loggers.
 The last stdout line is the result, one JSON object with ``"heron_result": 1``;
@@ -44,7 +46,15 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from src.core.config import INGEST_WRITER_ROLE, PLACEHOLDER_SECRET
 from src.sources import SourceName
-from src.sources.base import AssetTarget, BaseSource, FetchWindow, RawRecord, SourceError
+from src.sources.base import (
+    AssetTarget,
+    BaseSource,
+    CatalogueRecord,
+    CatalogueSource,
+    FetchWindow,
+    RawRecord,
+    SourceError,
+)
 from src.sources.registry import SourceOptions, SourceRegistry
 
 logger = logging.getLogger("heron.worker")
@@ -111,6 +121,15 @@ class AssetOutcome:
 
 
 @dataclass
+class CatalogueOutcome:
+    table: str
+    status: str  # loaded | fetched | failed | not_run
+    rows: int = 0
+    nul_stripped: int = 0
+    error: str | None = None
+
+
+@dataclass
 class IngestionResult:
     source: str | None
     job_run_id: str | None
@@ -119,6 +138,7 @@ class IngestionResult:
     rows_written: int = 0
     error: str | None = None
     assets: list[AssetOutcome] = field(default_factory=list)
+    catalogues: list[CatalogueOutcome] = field(default_factory=list)
 
     def to_json(self) -> str:
         body = {
@@ -130,6 +150,7 @@ class IngestionResult:
             "rows_written": self.rows_written,
             "error": self.error,
             "assets": [outcome.__dict__ for outcome in self.assets],
+            "catalogues": [outcome.__dict__ for outcome in self.catalogues],
         }
         return json.dumps(body, separators=(",", ":"), allow_nan=False)
 
@@ -148,6 +169,12 @@ class Repository:
     async def load(self, source: BaseSource, batch_id: UUID, records: Sequence[RawRecord]) -> int:
         async with self.engine.begin() as conn:
             return await source.load_raw(conn, batch_id, records)
+
+    async def load_catalogues(
+        self, source: CatalogueSource, batch_id: UUID, records: Sequence[CatalogueRecord]
+    ) -> int:
+        async with self.engine.begin() as conn:
+            return await source.load_catalogues(conn, batch_id, records)
 
 
 def _engine(settings: WorkerSettings) -> AsyncEngine:
@@ -172,6 +199,53 @@ def _engine(settings: WorkerSettings) -> AsyncEngine:
             },
         },
     )
+
+
+async def run_catalogues(
+    settings: WorkerSettings, repository: Repository, source: CatalogueSource
+) -> IngestionResult:
+    """Fetch, validate and load every catalogue of one source, all or nothing."""
+    result = IngestionResult(
+        source=settings.heron_source.value,
+        job_run_id=str(settings.heron_job_run_id),
+        window=None,
+    )
+    result.catalogues = [CatalogueOutcome(table, "not_run") for table in source.raw_tables]
+    outcomes = {outcome.table: outcome for outcome in result.catalogues}
+    logger.info("ingest %s: %d catalogue(s)", settings.heron_source.value, len(outcomes))
+    try:
+        records = [source.validate_catalogue(r) for r in source.fetch_catalogues()]
+    except SourceError as exc:
+        result.error = exc.code
+        pending = next((o for o in result.catalogues if o.status == "not_run"), None)
+        if pending is not None:
+            pending.status, pending.error = "failed", exc.code
+        logger.error("catalogue fetch failed: %s; nothing is loaded", exc.code)
+        return result
+    for record in records:
+        outcome = outcomes[record.raw_table]
+        outcome.status, outcome.rows = "fetched", record.rows
+        outcome.nul_stripped = record.nul_stripped
+        if record.nul_stripped:
+            logger.warning(
+                "catalogue %s: removed %d NUL character(s)", record.raw_table, record.nul_stripped
+            )
+        logger.info("catalogue %s: %d entr(ies)", record.raw_table, record.rows)
+    try:
+        result.rows_written = await repository.load_catalogues(
+            source, settings.heron_job_run_id, records
+        )
+    except Exception as exc:
+        logger.error("loading raw rows failed (%s); nothing is loaded", type(exc).__name__)
+        result.error = LOAD_FAILED
+        return result
+    for outcome in result.catalogues:
+        outcome.status = "loaded"
+    result.status = "success"
+    logger.info(
+        "ingest %s: %d raw row(s) written", settings.heron_source.value, result.rows_written
+    )
+    return result
 
 
 async def run_ingest(
@@ -289,13 +363,16 @@ def _prepare_yfinance_cache() -> None:
 
 
 async def _main_ingest(
-    settings: WorkerSettings, source_factory: Callable[[SourceName, SourceOptions], BaseSource]
+    settings: WorkerSettings,
+    source_factory: Callable[[SourceName, SourceOptions], BaseSource | CatalogueSource],
 ) -> IngestionResult:
     if settings.heron_source is SourceName.YAHOO_FINANCE:
         _prepare_yfinance_cache()
     source = source_factory(settings.heron_source, settings.source_options())
     engine = _engine(settings)
     try:
+        if isinstance(source, CatalogueSource):
+            return await run_catalogues(settings, Repository(engine), source)
         return await run_ingest(settings, Repository(engine), source)
     finally:
         source.close()
@@ -305,7 +382,9 @@ async def _main_ingest(
 def main(
     argv: Sequence[str] | None = None,
     out: TextIO | None = None,
-    source_factory: Callable[[SourceName, SourceOptions], BaseSource] = SourceRegistry.create,
+    source_factory: Callable[
+        [SourceName, SourceOptions], BaseSource | CatalogueSource
+    ] = SourceRegistry.create,
 ) -> int:
     out = out or sys.stdout
     args = list(sys.argv[1:] if argv is None else argv)

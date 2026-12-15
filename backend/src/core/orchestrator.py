@@ -51,7 +51,7 @@ from src.core.docker_gateway import (
     DockerGateway,
 )
 from src.core.redaction import Redactor
-from src.sources import SourceName
+from src.sources import CATALOGUE_SOURCES, SourceName
 
 logger = logging.getLogger(__name__)
 
@@ -430,6 +430,22 @@ def parse_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str
                     "error": _code(asset.get("error")),
                 }
             )
+        catalogues = body.get("catalogues", [])
+        if not isinstance(catalogues, list) or len(catalogues) > MAX_RESULT_ASSETS:
+            return None
+        clean_catalogues = []
+        for catalogue in catalogues:
+            if not isinstance(catalogue, dict) or catalogue.get("status") not in _ASSET_STATUSES:
+                return None
+            clean_catalogues.append(
+                {
+                    "table": _text(catalogue.get("table"), redactor),
+                    "status": catalogue["status"],
+                    "rows": _count(catalogue.get("rows", 0)),
+                    "nul_stripped": _count(catalogue.get("nul_stripped", 0)),
+                    "error": _code(catalogue.get("error")),
+                }
+            )
         return {
             "status": body["status"],
             "source": _text(body.get("source"), redactor),
@@ -437,6 +453,7 @@ def parse_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str
             "rows_written": _count(body.get("rows_written")),
             "error": _code(body.get("error")),
             "assets": clean_assets,
+            "catalogues": clean_catalogues,
         }
     except TypeError, ValueError:
         return None
@@ -477,16 +494,17 @@ class JobStore:
     ) -> UUID:
         try:
             async with self._engine.begin() as conn:
-                mappings = await conn.scalar(
-                    text(
-                        "SELECT count(*) FROM config.asset_source_mappings m "
-                        "JOIN config.tracked_assets a ON a.id = m.asset_id "
-                        "WHERE m.source_name = :source AND m.is_active AND a.is_active"
-                    ),
-                    {"source": source.value},
-                )
-                if not mappings:
-                    raise NoActiveMappings
+                if source not in CATALOGUE_SOURCES:
+                    mappings = await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM config.asset_source_mappings m "
+                            "JOIN config.tracked_assets a ON a.id = m.asset_id "
+                            "WHERE m.source_name = :source AND m.is_active AND a.is_active"
+                        ),
+                        {"source": source.value},
+                    )
+                    if not mappings:
+                        raise NoActiveMappings
                 return await conn.scalar(
                     text(
                         "INSERT INTO audit.job_runs "

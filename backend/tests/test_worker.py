@@ -13,10 +13,12 @@ from uuid import UUID, uuid4
 import pytest
 
 import src.worker as worker
-from src.sources import SourceName
+from src.sources import CATALOGUE_SOURCES, SourceName
 from src.sources.base import (
     AssetTarget,
     BaseSource,
+    CatalogueRecord,
+    CatalogueSource,
     FetchWindow,
     RawRecord,
     SourceError,
@@ -24,7 +26,7 @@ from src.sources.base import (
     strip_nul,
 )
 from src.sources.registry import SourceOptions, SourceRegistry
-from src.worker import IngestionResult, WorkerSettings, run_ingest
+from src.worker import IngestionResult, WorkerSettings, run_catalogues, run_ingest
 
 FAKE_PASSWORD = "test-secret-not-real-ingest"
 FAKE_KEY = "test-secret-not-real-coingecko"
@@ -74,6 +76,32 @@ class FakeSource(BaseSource):
         self.closed = True
 
 
+class FakeCatalogueSource(CatalogueSource):
+    name = SourceName.COINGECKO
+    raw_tables = ("coingecko_coins", "coingecko_asset_platforms")
+
+    def __init__(self, error: str | None = None, invalid: str | None = None) -> None:
+        self.error = error
+        self.invalid = invalid
+        self.closed = False
+
+    def fetch_catalogues(self) -> list[CatalogueRecord]:
+        if self.error:
+            raise SourceError(self.error)
+        return [
+            CatalogueRecord(table, {"path": f"/{table}"}, [{"id": "a"}, {"id": "b"}], 0, 1)
+            for table in self.raw_tables
+        ]
+
+    def validate_catalogue(self, record: CatalogueRecord) -> CatalogueRecord:
+        if record.raw_table == self.invalid:
+            raise SourceError("invalid_response")
+        return CatalogueRecord(**{**record.__dict__, "rows": len(record.payload)})
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class FakeRepository:
     def __init__(self, targets, read_error=None, load_error=None) -> None:
         self.targets = targets
@@ -91,6 +119,9 @@ class FakeRepository:
             raise self.load_error
         self.loaded.append((batch_id, list(records)))
         return len(records)
+
+    async def load_catalogues(self, source, batch_id, records) -> int:
+        return await self.load(source, batch_id, records)
 
 
 @pytest.fixture
@@ -194,13 +225,81 @@ def test_base_url_override_needs_the_flag(env) -> None:
     assert refused.source_options().coingecko_base_url == ""
 
 
+def test_catalogue_sources_match_the_connectors() -> None:
+    catalogues = {n for n in SourceName if issubclass(SourceRegistry.connector(n), CatalogueSource)}
+    assert catalogues == CATALOGUE_SOURCES
+
+
 def test_registry_builds_each_source() -> None:
     assert set(SourceRegistry.names()) == set(SourceName)
     for name in SourceName:
         source = SourceRegistry.create(name, SourceOptions())
         assert source.name is name
-        assert SourceRegistry.raw_table(name) == source.raw_table
+        assert isinstance(source, SourceRegistry.connector(name))
         source.close()
+
+
+# --- run_catalogues -------------------------------------------------------------
+
+
+async def test_catalogues_load_one_row_per_endpoint(env) -> None:
+    repo = FakeRepository([])
+    result = await run_catalogues(_settings(env), repo, FakeCatalogueSource())
+    assert (result.status, result.rows_written, result.error) == ("success", 2, None)
+    assert result.window is None
+    assert [(c.table, c.status, c.rows, c.nul_stripped) for c in result.catalogues] == [
+        ("coingecko_coins", "loaded", 2, 1),
+        ("coingecko_asset_platforms", "loaded", 2, 1),
+    ]
+    batch_id, records = repo.loaded[0]
+    assert batch_id == JOB_ID
+    assert [r.raw_table for r in records] == ["coingecko_coins", "coingecko_asset_platforms"]
+
+
+async def test_catalogue_fetch_failure_loads_nothing(env) -> None:
+    repo = FakeRepository([])
+    result = await run_catalogues(
+        _settings(env), repo, FakeCatalogueSource(error="vendor_unavailable")
+    )
+    assert (result.status, result.error, result.rows_written) == (
+        "failed",
+        "vendor_unavailable",
+        0,
+    )
+    assert repo.loaded == []
+    assert [(c.status, c.error) for c in result.catalogues] == [
+        ("failed", "vendor_unavailable"),
+        ("not_run", None),
+    ]
+
+
+async def test_catalogue_validation_failure_loads_nothing(env) -> None:
+    repo = FakeRepository([])
+    source = FakeCatalogueSource(invalid="coingecko_asset_platforms")
+    result = await run_catalogues(_settings(env), repo, source)
+    assert (result.status, result.error) == ("failed", "invalid_response")
+    assert repo.loaded == []
+
+
+async def test_catalogue_load_error_is_a_fixed_code(env, caplog) -> None:
+    caplog.set_level(logging.DEBUG)
+    repo = FakeRepository([], load_error=RuntimeError(f"password={FAKE_PASSWORD}"))
+    result = await run_catalogues(_settings(env), repo, FakeCatalogueSource())
+    assert (result.status, result.error) == ("failed", "load_failed")
+    assert FAKE_PASSWORD not in caplog.text
+
+
+def test_main_runs_a_catalogue_source_without_reading_mappings(env, monkeypatch) -> None:
+    env()
+    repo = FakeRepository([], read_error=AssertionError("mappings read"))
+    source = FakeCatalogueSource()
+    code, lines = _run_main(monkeypatch, ["ingest"], repo, source)
+    assert code == 0
+    result = json.loads(lines[-1])
+    assert result["status"] == "success"
+    assert result["assets"] == []
+    assert [c["table"] for c in result["catalogues"]] == list(source.raw_tables)
+    assert source.closed
 
 
 # --- main(): the output contract ----------------------------------------------

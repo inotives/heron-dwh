@@ -313,6 +313,36 @@ def test_result_parsing_keeps_only_the_contract() -> None:
     assert VENDOR not in json.dumps(cleaned)
 
 
+def test_result_parsing_keeps_catalogue_outcomes() -> None:
+    job_id = uuid4()
+    body = json.loads(_result(job_id))
+    body["assets"] = []
+    body["catalogues"] = [
+        {"table": "coingecko_coins", "status": "loaded", "rows": 17000, "extra": "x"},
+        {"table": "coingecko_asset_platforms", "status": "failed", "error": "rate_limited"},
+    ]
+    parsed = parse_result(json.dumps(body), job_id, redactor)
+    assert parsed["catalogues"] == [
+        {
+            "table": "coingecko_coins",
+            "status": "loaded",
+            "rows": 17000,
+            "nul_stripped": 0,
+            "error": None,
+        },
+        {
+            "table": "coingecko_asset_platforms",
+            "status": "failed",
+            "rows": 0,
+            "nul_stripped": 0,
+            "error": "rate_limited",
+        },
+    ]
+    assert parse_result(_result(job_id), job_id, redactor)["catalogues"] == []
+    body["catalogues"][0]["status"] = "unknown"
+    assert parse_result(json.dumps(body), job_id, redactor) is None
+
+
 @pytest.mark.parametrize(
     "line",
     [

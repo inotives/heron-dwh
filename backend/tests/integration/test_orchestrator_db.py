@@ -114,6 +114,29 @@ async def test_no_active_mappings_creates_no_job(stack, engine) -> None:
             conn.commit()
 
 
+async def test_catalogue_source_needs_no_mapping(stack, engine) -> None:
+    with stack.connect("app_writer") as conn:
+        active = [
+            row[0]
+            for row in conn.execute(
+                "UPDATE config.asset_source_mappings SET is_active = false "
+                "WHERE source_name = 'coingecko' AND is_active RETURNING id"
+            ).fetchall()
+        ]
+        conn.commit()
+    store = JobStore(engine)
+    try:
+        job_id = await store.create(SourceName.COINGECKO, "manual", None, 30)
+        await store.finalize(job_id, "FAILED", "launch_failed", None, {})
+    finally:
+        with stack.connect("app_writer") as conn:
+            conn.execute(
+                "UPDATE config.asset_source_mappings SET is_active = true WHERE id = ANY(%s)",
+                (active,),
+            )
+            conn.commit()
+
+
 async def test_only_one_backend_holds_the_coordinator_lock(engine) -> None:
     first = Coordinator(engine)
     second = Coordinator(engine)
