@@ -26,6 +26,9 @@ import json
 import os
 import secrets
 import subprocess
+import sys
+import tempfile
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
@@ -35,6 +38,8 @@ import psycopg
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+BACKEND_DIR = REPO_ROOT / "backend"
+DBT = Path(sys.executable).parent / "dbt"
 BASE_COMPOSE = REPO_ROOT / "docker-compose.yml"
 TEST_COMPOSE = REPO_ROOT / "docker" / "compose.test.yml"
 
@@ -210,6 +215,54 @@ class ComposeStack:
         )
         networks = json.loads(result.stdout)
         return {name: data["IPAddress"] for name, data in networks.items()}
+
+    def dbt(self, *args: str, timeout: float = 600) -> subprocess.CompletedProcess[str]:
+        """Run the venv's dbt from the host as dbt_transformer on the published port.
+
+        Call `wait_dbt_idle()` first: a dbt worker of the test stack may be
+        building the same relations. Output is redacted; dbt never sees another
+        role's password.
+        """
+        work = Path(tempfile.mkdtemp(prefix="heron-dbt-"))
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(work),
+            "DB_HOST": self.host,
+            "DB_PORT": str(self.port),
+            "DB_NAME": DB_NAME,
+            "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": self.passwords["dbt_transformer"],
+            "DBT_PROFILES_DIR": str(BACKEND_DIR),
+            "DBT_TARGET_PATH": str(work / "target"),
+            "DBT_LOG_PATH": str(work / "logs"),
+            "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
+        }
+        result = subprocess.run(  # noqa: S603 - fixed argv, venv's own dbt
+            [str(DBT), *args, "--project-dir", str(BACKEND_DIR)],
+            cwd=BACKEND_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        result.stdout = self.redact(result.stdout)
+        result.stderr = self.redact(result.stderr)
+        return result
+
+    def wait_dbt_idle(self, timeout: float = 600) -> None:
+        """Wait until no dbt job of the test stack is PENDING or RUNNING."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.connect("app_writer") as conn:
+                active = conn.execute(
+                    "SELECT count(*) FROM audit.job_runs"
+                    " WHERE job_type = 'dbt' AND status IN ('PENDING', 'RUNNING')"
+                ).fetchone()[0]
+            if not active:
+                return
+            if time.monotonic() > deadline:
+                raise AssertionError("a dbt job stayed active")
+            time.sleep(2)
 
     def connect(self, role: str, password: str | None = None, **kwargs) -> psycopg.Connection:
         if password is None:

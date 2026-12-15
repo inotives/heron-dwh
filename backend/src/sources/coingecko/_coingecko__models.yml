@@ -1,0 +1,30 @@
+version: 2
+
+models:
+  - name: stg_coingecko__coins
+    description: >
+      Every coin of the latest CoinGecko /coins/list snapshot, with contract
+      addresses per platform as JSONB. Latest batch only (ingested_at, then id).
+    columns:
+      - name: coin_id
+        data_tests: [not_null]
+      - name: symbol
+        data_tests: [not_null]
+      - name: name
+        data_tests: [not_null]
+      - name: platforms
+        description: Platform id to contract address; empty object when none.
+      - name: batch_id
+        description: The coingecko job run that fetched the snapshot.
+
+  - name: stg_coingecko__asset_platforms
+    description: >
+      Every asset platform of the latest CoinGecko /asset_platforms snapshot.
+      Latest batch only (ingested_at, then id).
+    columns:
+      - name: platform_id
+        data_tests: [not_null]
+      - name: chain_identifier
+        description: EVM chain id; null for non-EVM platforms.
+      - name: batch_id
+        description: The coingecko job run that fetched the snapshot.
