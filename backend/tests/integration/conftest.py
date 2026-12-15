@@ -56,7 +56,7 @@ DBT_SCHEMAS = ("staging", "intermediate", "mart")
 APP_SCHEMAS = MIGRATOR_SCHEMAS + DBT_SCHEMAS
 PROBE_TABLE = "it_probe"
 BASELINE_REVISION = "0001_baseline"
-HEAD_REVISION = "0002_auth_schema"
+HEAD_REVISION = "0005_raw_tables"
 
 # Variables Compose would interpolate from the caller's shell, where a shell
 # value beats --env-file. They are removed so only the fake values apply.
