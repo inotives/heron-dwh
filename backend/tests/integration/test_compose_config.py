@@ -79,7 +79,8 @@ def test_migrate_holds_no_other_role_password(stack, environments) -> None:
 
 
 @pytest.mark.parametrize(
-    "service", ["docker-proxy", "frontend", "dbt-probe", "ingest-probe", "edge-probe"]
+    "service",
+    ["docker-proxy", "frontend", "dbt-probe", "ingest-probe", "edge-probe", "stub-vendor"],
 )
 def test_service_holds_no_database_password(stack, environments, service: str) -> None:
     env = environments[service]

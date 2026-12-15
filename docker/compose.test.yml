@@ -29,6 +29,12 @@ services:
   backend:
     ports: !override
       - "127.0.0.1::8000"
+    # Test-only vendor URL (IP-0003): coingecko workers call the stub vendor.
+    # The backend honors COINGECKO_BASE_URL only with the flag, and the worker
+    # checks the flag again. Never set these for the dev project.
+    environment:
+      HERON_ALLOW_VENDOR_URL_OVERRIDE: "true"
+      COINGECKO_BASE_URL: http://stub-vendor:8080
 
   # Random 127.0.0.1 port for the same reason as backend.
   frontend:
@@ -61,6 +67,22 @@ services:
     pull_policy: never
     networks:
       - edge
+    restart: "no"
+
+  # Stub CoinGecko for the end-to-end ingestion tests (IP-0003 T-0007). On
+  # egress only, like the real vendor; starting it makes Compose create the
+  # project's egress network. Holds no credentials.
+  stub-vendor:
+    profiles: ["stub"]
+    image: heron-backend:latest
+    pull_policy: never
+    command: ["python", "/stub/stub_vendor.py"]
+    environment:
+      STUB_SLOW_SECONDS: "20"
+    volumes:
+      - ./backend/tests/integration/stub_vendor.py:/stub/stub_vendor.py:ro
+    networks:
+      - egress
     restart: "no"
 
   # Positive control only (see above). Never a model for a real service.
