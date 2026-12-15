@@ -307,7 +307,7 @@ CHECK = errors.CheckViolation
 @pytest.mark.parametrize(
     ("sql", "error"),
     [
-        (f"{JOB_COLUMNS}) VALUES ('dbt', NULL, 'PENDING', 'manual')", CHECK),
+        (f"{JOB_COLUMNS}) VALUES ('report', NULL, 'PENDING', 'manual')", CHECK),
         (f"{JOB_COLUMNS}) VALUES ('ingest', 'binance', 'PENDING', 'manual')", CHECK),
         (f"{JOB_COLUMNS}) VALUES ('ingest', NULL, 'PENDING', 'manual')", CHECK),
         (f"{JOB_COLUMNS}) VALUES ('ingest', 'coingecko', 'DONE', 'manual')", CHECK),

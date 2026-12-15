@@ -33,6 +33,11 @@ def test_asset_create_normalizes_and_defaults() -> None:
     assert body.metadata == {}
 
 
+@pytest.mark.parametrize("asset_class", ["crypto", "equity", "etf", "commodity"])
+def test_asset_accepts_every_asset_class(asset_class: str) -> None:
+    assert _asset(asset_class=asset_class).asset_class == asset_class
+
+
 def test_asset_strips_surrounding_whitespace_of_any_kind() -> None:
     assert _asset(symbol="\tbtc\n").symbol == "BTC"
 
