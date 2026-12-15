@@ -72,6 +72,7 @@ _SCRUBBED_PREFIXES = (
     "INGEST_",
     "JOB_",
     "HERON_ALLOW_",
+    "TRACKED_",
 )
 
 # Seed accounts (spec 4.4): role -> (email variable, password variable, email).
@@ -158,7 +159,11 @@ class ComposeStack:
         return text
 
     def compose(
-        self, *args: str, check: bool = True, timeout: float = 600
+        self,
+        *args: str,
+        check: bool = True,
+        timeout: float = 600,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [
             "docker",
@@ -178,7 +183,7 @@ class ComposeStack:
         result = subprocess.run(  # noqa: S603 - fixed argv, no shell
             cmd,
             cwd=REPO_ROOT,
-            env=self._compose_env,
+            env={**self._compose_env, **(extra_env or {})},
             capture_output=True,
             text=True,
             timeout=timeout,

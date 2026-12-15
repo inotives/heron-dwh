@@ -140,3 +140,24 @@ def test_backend_waits_for_a_healthy_docker_proxy(stack) -> None:
         "service_healthy"
     )
     assert "healthcheck" in config["services"]["docker-proxy"]
+
+
+def test_import_assets_holds_only_app_writer_password(stack, environments) -> None:
+    env = environments["import-assets"]
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == ["APP_WRITER_PASSWORD"]
+    assert env["APP_WRITER_PASSWORD"] == stack.passwords["app_writer"]
+    others = {pw for role, pw in stack.passwords.items() if role != "app_writer"}
+    assert _names_holding(env, others | {stack.superuser_password, stack.jwt_secret_key}) == []
+
+
+def test_import_assets_is_isolated(stack) -> None:
+    config = json.loads(stack.compose("--profile", "*", "config", "--format", "json").stdout)
+    service = config["services"]["import-assets"]
+    assert sorted(service["networks"]) == ["data"]
+    assert service["read_only"] is True
+    assert service["cap_drop"] == ["ALL"]
+    mounts = service["volumes"]
+    assert [(m["type"], m["target"], m.get("read_only")) for m in mounts] == [
+        ("bind", "/data", True)
+    ]
+    assert "docker.sock" not in json.dumps(service)

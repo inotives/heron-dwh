@@ -175,6 +175,41 @@ services:
         condition: service_started
     restart: unless-stopped
 
+  # One-off tracked-asset import (IP-0004), as app_writer only, on the data
+  # network only. Mounts the host folder TRACKED_ASSETS_DIR read-only:
+  #   docker compose --profile tools run --rm import-assets
+  import-assets:
+    profiles: ["tools"]
+    image: heron-backend:latest
+    pull_policy: never
+    working_dir: /app
+    command: ["python", "-m", "src.import_assets", "--dir", "/data"]
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-heron}
+      APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD:?APP_WRITER_PASSWORD is required}
+    volumes:
+      # The default path does not exist, so an unset TRACKED_ASSETS_DIR fails
+      # this service only, instead of every Compose command.
+      - type: bind
+        source: ${TRACKED_ASSETS_DIR:-/nonexistent-set-TRACKED_ASSETS_DIR}
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
   # dbt in dev, as dbt_transformer only, on the data network only (D17, D18):
   #   docker compose --profile tools run --rm dbt dbt debug
   dbt:
