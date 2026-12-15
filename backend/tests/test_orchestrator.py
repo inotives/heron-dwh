@@ -26,6 +26,7 @@ from src.core.orchestrator import (
     TIMEOUT,
     WORKER_FAILED,
     ActiveJob,
+    Enqueued,
     JobAlreadyActive,
     LaunchSpec,
     LaunchSpecError,
@@ -724,6 +725,7 @@ class FakeStore:
         job_id = uuid4()
         self.jobs[job_id] = {
             "source": source,
+            "job_type": "ingest",
             "status": "PENDING",
             "started_at": None,
             "days": days,
@@ -732,8 +734,41 @@ class FakeStore:
 
     async def mark_running(self, job_id, started_at, name) -> None:
         job = self.jobs[job_id]
-        if job["status"] == "PENDING":
-            job.update(status="RUNNING", started_at=job["started_at"] or started_at, name=name)
+        if job["status"] in {"PENDING", "RUNNING"}:
+            job.update(
+                status="RUNNING",
+                started_at=job["started_at"] or started_at,
+                name=job.get("name") or name,
+            )
+
+    def _dbt(self, status: str) -> list[UUID]:
+        return [i for i, j in self.jobs.items() if j["job_type"] == "dbt" and j["status"] == status]
+
+    async def enqueue_dbt(self, trigger_type, triggered_by) -> Enqueued:
+        return self._enqueue({"user_id": str(triggered_by)}, trigger_type, triggered_by)
+
+    def _enqueue(self, requester, trigger_type, triggered_by) -> Enqueued:
+        for job_id in self._dbt("PENDING"):
+            self.jobs[job_id]["requested_by"].append(requester)
+            return Enqueued(job_id, coalesced=True)
+        job_id = uuid4()
+        self.jobs[job_id] = {
+            "source": None,
+            "job_type": "dbt",
+            "status": "PENDING",
+            "started_at": None,
+            "trigger_type": trigger_type,
+            "requested_by": [requester],
+        }
+        return Enqueued(job_id, coalesced=False)
+
+    async def claim_dbt(self) -> UUID | None:
+        if self._dbt("RUNNING"):
+            return None
+        for job_id in self._dbt("PENDING"):
+            self.jobs[job_id].update(status="RUNNING", started_at=T0)
+            return job_id
+        return None
 
     async def append_logs(self, job_id, lines) -> None:
         self.logs.setdefault(job_id, []).extend(lines)
@@ -742,10 +777,19 @@ class FakeStore:
         job = self.jobs[job_id]
         if job["status"] in {"PENDING", "RUNNING"}:
             job.update(status=status, reason=reason, exit_code=exit_code, metadata=metadata)
+            if job["job_type"] == "ingest" and status == "SUCCESS":
+                self._enqueue({"job_id": str(job_id)}, "dag", None)
 
     async def active(self) -> list[ActiveJob]:
         return [
-            ActiveJob(job_id, j["status"], j["started_at"], len(self.logs.get(job_id, [])))
+            ActiveJob(
+                job_id,
+                j["status"],
+                j["started_at"],
+                len(self.logs.get(job_id, [])),
+                j["job_type"],
+                j.get("name"),
+            )
             for job_id, j in self.jobs.items()
             if j["status"] in {"PENDING", "RUNNING"}
         ]
@@ -774,7 +818,7 @@ def _orchestrator(gateway=None, store=None, leader=True, clock=None, settings=SE
 
 async def _settle(orch: Orchestrator) -> None:
     for _ in range(50):
-        tasks = list(orch._monitors.values())
+        tasks = [*orch._monitors.values(), *orch._queue_checks]
         if not tasks:
             return
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -803,7 +847,7 @@ async def test_success_stores_logs_result_and_removes_the_container(caplog) -> N
     assert job["metadata"]["result"]["rows_written"] == 1
     assert job["name"] == f"heron-test-job-worker-{job_id}"
     assert gateway.connected == [("heron-test_egress", f"c-{job_id}")]
-    assert gateway.removed == [f"c-{job_id}"]
+    assert _ingest_removed(gateway, store) == [f"c-{job_id}"]
     stored = [line["line"] for line in store.logs[job_id]]
     assert INGEST not in "".join(stored)
     assert INGEST not in caplog.text and VENDOR not in caplog.text
@@ -818,6 +862,12 @@ def _fixed_id(store: FakeStore, job_id: UUID):
         return job_id
 
     return create
+
+
+def _ingest_removed(gateway: FakeGateway, store: FakeStore) -> list[str]:
+    """Removed ingestion containers; a successful ingestion also runs a dbt build."""
+    dbt = {f"c-{i}" for i, j in store.jobs.items() if j["job_type"] == "dbt"}
+    return [cid for cid in gateway.removed if cid not in dbt]
 
 
 def store_logs(gateway, job_id):
@@ -954,6 +1004,7 @@ def _orphan_job(store: FakeStore, status: str = "RUNNING", logged: int = 0) -> U
     job_id = uuid4()
     store.jobs[job_id] = {
         "source": SourceName.COINGECKO,
+        "job_type": "ingest",
         "status": status,
         "started_at": T0 if status == "RUNNING" else None,
         "days": 30,
@@ -1009,7 +1060,9 @@ async def test_reconcile_reattaches_finalizes_and_fails_lost_jobs() -> None:
             CONTAINER_LOST,
         )
     assert orphan_cid in gateway.removed
-    assert gateway.containers == {}
+    # Only the dbt build queued by the ingestion successes may remain.
+    ingest_ids = {str(running), str(exited), str(pending_running)}
+    assert all(c.job_run_id not in ingest_ids for c in gateway.containers.values())
 
 
 async def test_reconcile_never_fails_a_job_on_a_docker_error() -> None:
@@ -1080,7 +1133,7 @@ async def test_a_failed_finalize_keeps_the_container_for_reconciliation() -> Non
     await orch.tick()  # reconciliation was requested
     await _settle(orch)
     assert (store.jobs[job_id]["status"], store.jobs[job_id]["exit_code"]) == ("SUCCESS", 0)
-    assert gateway.removed == [f"c-{job_id}"]
+    assert _ingest_removed(gateway, store) == [f"c-{job_id}"]
 
 
 async def test_a_stream_cut_while_running_is_followed_again() -> None:
@@ -1107,3 +1160,169 @@ async def test_validator_ties_vendor_url_variables_to_the_setting() -> None:
     spec = _spec(job_id, settings=allowed)
     with pytest.raises(LaunchSpecError):
         validate_launch_spec(spec, SETTINGS, PROJECT, NETWORKS, job_id)
+
+
+# --- The dbt queue (IP-0004 T-0009) ----------------------------------------------
+
+
+def _dbt_success(job_id: UUID) -> bytes:
+    body = {
+        "heron_result": 1,
+        "status": "success",
+        "job_run_id": str(job_id),
+        "error": None,
+        "build": {
+            "counts": {"success": 5, "pass": 9},
+            "nodes": 14,
+            "elapsed_seconds": 3.5,
+            "failed": [],
+            "failed_total": 0,
+        },
+    }
+    return json.dumps(body).encode() + b"\n"
+
+
+class DbtScripts(dict):
+    """Gives every dbt job a successful dbt result line, unless set otherwise."""
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return Script([(STDOUT, _dbt_success(UUID(key)))])
+
+
+async def test_ingestion_success_queues_and_runs_one_dbt_build() -> None:
+    orch, gateway, store = _orchestrator()
+    gateway.scripts = DbtScripts()
+    await _ready(orch)
+    ingest_id = uuid4()
+    store.create = _fixed_id(store, ingest_id)
+    gateway.scripts[str(ingest_id)] = Script([(STDOUT, _result(ingest_id).encode() + b"\n")])
+    await orch.submit(SourceName.COINGECKO, "manual", None)
+    await _settle(orch)
+    [dbt_id] = [i for i, j in store.jobs.items() if j["job_type"] == "dbt"]
+    dbt = store.jobs[dbt_id]
+    assert (dbt["status"], dbt["trigger_type"]) == ("SUCCESS", "dag")
+    assert dbt["requested_by"] == [{"job_id": str(ingest_id)}]
+    assert dbt["metadata"]["result"]["build"]["counts"] == {"pass": 9, "success": 5}
+    created = gateway.created[-1]
+    assert created["command"] == ["python", "-m", "src.worker", "dbt"]
+    assert created["network"] == "heron-test_data"
+    assert ("heron-test_egress", f"c-{dbt_id}") not in gateway.connected
+    assert f"c-{dbt_id}" in gateway.removed
+
+
+async def test_a_failed_ingestion_queues_nothing() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    ingest_id = uuid4()
+    store.create = _fixed_id(store, ingest_id)
+    gateway.scripts[str(ingest_id)] = Script(
+        [(STDOUT, _result(ingest_id, status="failed").encode() + b"\n")], exit_code=1
+    )
+    await orch.submit(SourceName.COINGECKO, "manual", None)
+    await _settle(orch)
+    assert [j["job_type"] for j in store.jobs.values()] == ["ingest"]
+
+
+async def test_a_build_is_not_claimed_while_another_runs() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    running = store._enqueue({"user_id": "a"}, "manual", None).job_id
+    store.jobs[running].update(status="RUNNING", name="heron-test-job-worker-x")
+    queued = store._enqueue({"user_id": "b"}, "manual", None).job_id
+    assert await orch.check_dbt_queue() is None
+    assert store.jobs[queued]["status"] == "PENDING"
+    assert gateway.created == []
+
+
+async def test_reconciliation_leaves_a_queued_build_alone_on_every_pass() -> None:
+    orch, _, store = _orchestrator()
+    await _ready(orch)
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    for _ in range(3):  # D34: passes can repeat
+        assert await orch._reconcile()
+        assert store.jobs[queued]["status"] == "PENDING"
+
+
+async def test_after_a_restart_the_queued_build_is_launched() -> None:
+    store = FakeStore()
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    orch, gateway, store = _orchestrator(store=store)
+    gateway.scripts = DbtScripts()
+    await orch.tick()  # prepare, reconcile, then check the queue
+    await _settle(orch)
+    assert store.jobs[queued]["status"] == "SUCCESS"
+
+
+async def test_a_running_build_with_no_container_is_failed_and_not_retried() -> None:
+    store = FakeStore()
+    lost = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    store.jobs[lost].update(status="RUNNING", started_at=T0)
+    orch, gateway, store = _orchestrator(store=store)
+    await _ready(orch)
+    assert await orch.reconcile()
+    await _settle(orch)
+    assert (store.jobs[lost]["status"], store.jobs[lost]["reason"]) == ("FAILED", CONTAINER_LOST)
+    assert gateway.created == []  # never relaunched
+
+
+async def test_a_dbt_launch_failure_is_final_and_the_next_build_still_runs() -> None:
+    orch, gateway, store = _orchestrator()
+    gateway.scripts = DbtScripts()
+    await _ready(orch)
+    first = store._enqueue({"user_id": "a"}, "manual", None).job_id
+    original_create = gateway.create_container
+
+    def create_once_failing(kwargs: dict) -> str:
+        if kwargs["labels"]["heron.job_run_id"] == str(first):
+            # A build is queued while the first one launches, then Docker refuses.
+            store._enqueue({"user_id": "b"}, "manual", None)
+            raise RuntimeError(f"docker said no; {DBT}")
+        return original_create(kwargs)
+
+    gateway.create_container = create_once_failing
+    assert await orch.check_dbt_queue() == first
+    await _settle(orch)
+    assert (store.jobs[first]["status"], store.jobs[first]["reason"]) == ("FAILED", LAUNCH_FAILED)
+    [second] = [i for i, j in store.jobs.items() if j["job_type"] == "dbt" and i != first]
+    assert store.jobs[second]["status"] == "SUCCESS"  # launched after the failure
+
+
+async def test_a_queued_build_waits_while_docker_is_down() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    gateway.fail.add("ping")
+    assert await orch.check_dbt_queue() is None
+    assert store.jobs[queued]["status"] == "PENDING"
+
+
+async def test_manual_enqueue_needs_the_launcher() -> None:
+    orch, gateway, store = _orchestrator()
+    with pytest.raises(OrchestratorUnavailable):
+        await orch.enqueue_dbt(uuid4())
+    await _ready(orch)
+    gateway.scripts = DbtScripts()
+    first = await orch.enqueue_dbt(uuid4())
+    assert first.coalesced is False
+    await _settle(orch)
+    assert store.jobs[first.job_id]["status"] == "SUCCESS"
+
+
+async def test_a_dbt_worker_secret_in_its_result_never_reaches_the_job() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    line = json.loads(_dbt_success(queued))
+    line["build"]["failed"] = [f"model.heron.{DBT}"]
+    line["build"]["message"] = DBT
+    gateway.scripts[str(queued)] = Script(
+        [(STDERR, f"dbt says {DBT}\n".encode()), (STDOUT, json.dumps(line).encode() + b"\n")]
+    )
+    await orch.check_dbt_queue()
+    await _settle(orch)
+    job = store.jobs[queued]
+    assert job["status"] == "SUCCESS"
+    assert DBT not in json.dumps(job["metadata"])
+    assert DBT not in "".join(entry["line"] for entry in store.logs[queued])

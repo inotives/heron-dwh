@@ -19,6 +19,16 @@ Startup reconciliation re-attaches running containers, finalizes exited ones
 from their logs, and fails jobs whose container Docker confirms is gone. A
 Docker error never marks a job ``FAILED``: the step is retried.
 
+dbt jobs (IP-0004 D-a, D-b) form a coalescing queue in ``audit.job_runs``: at
+most one ``PENDING`` and one ``RUNNING`` dbt job. An ingestion ``SUCCESS`` and
+its dbt enqueue are one transaction; a manual trigger enqueues too. Enqueue
+and claim serialize on a transaction-scoped advisory lock. ``check_dbt_queue()``
+moves the ``PENDING`` job to ``RUNNING`` before it creates the container, so a
+later ingestion queues a new build instead of joining one that may already
+have read its data. A queued dbt job (``PENDING``, no container) is never
+failed by reconciliation. Launch failures and lost dbt containers are not
+retried.
+
 Nothing here logs or returns a container's environment, the launch spec, or
 exception text from Docker or the database; only exception type names.
 """
@@ -152,6 +162,9 @@ TIMEOUT: Final = "timeout"
 LAUNCH_FAILED: Final = "launch_failed"
 CONTAINER_LOST: Final = "orchestrator_restarted_or_container_lost"
 ONE_ACTIVE_INDEX: Final = "job_runs_one_active_per_source"
+# pg_advisory_xact_lock key of the dbt queue: "herondbt" as a bigint.
+DBT_QUEUE_LOCK_KEY: Final = int.from_bytes(b"herondbt", "big")
+MAX_DBT_REQUESTERS: Final = 100
 
 
 class OrchestratorUnavailable(RuntimeError):
@@ -675,6 +688,19 @@ class ActiveJob:
     status: str
     started_at: datetime | None
     max_seq: int
+    job_type: str = JOB_TYPE_INGEST
+    container_name: str | None = None
+
+    @property
+    def queued_dbt(self) -> bool:
+        """A dbt job waiting in the queue: never launched, so it has no container."""
+        return self.job_type == JOB_TYPE_DBT and self.status == PENDING and not self.container_name
+
+
+@dataclass(frozen=True)
+class Enqueued:
+    job_id: UUID
+    coalesced: bool  # joined the existing PENDING dbt job
 
 
 class JobStore:
@@ -719,15 +745,41 @@ class JobStore:
             raise
 
     async def mark_running(self, job_id: UUID, started_at: datetime, name: str) -> None:
+        """Record the container; a claimed dbt job is already RUNNING."""
         async with self._engine.begin() as conn:
             await conn.execute(
                 text(
                     "UPDATE audit.job_runs SET status = 'RUNNING', "
                     "started_at = coalesce(started_at, :now), "
                     "container_name = coalesce(container_name, :name) "
-                    "WHERE id = :id AND status = 'PENDING'"
+                    "WHERE id = :id AND status IN ('PENDING', 'RUNNING')"
                 ),
                 {"now": started_at, "name": name, "id": job_id},
+            )
+
+    async def enqueue_dbt(self, trigger_type: str, triggered_by: UUID | None) -> Enqueued:
+        """Queue a dbt build for a manual trigger (D-e)."""
+        requester = {"user_id": str(triggered_by)} if triggered_by else {"trigger": trigger_type}
+        async with self._engine.begin() as conn:
+            return await _enqueue_dbt(conn, requester, trigger_type, triggered_by)
+
+    async def claim_dbt(self) -> UUID | None:
+        """Move the PENDING dbt job to RUNNING when no dbt job runs (D-b)."""
+        async with self._engine.begin() as conn:
+            await _lock_dbt_queue(conn)
+            running = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM audit.job_runs "
+                    "WHERE job_type = 'dbt' AND status = 'RUNNING'"
+                )
+            )
+            if running:
+                return None
+            return await conn.scalar(
+                text(
+                    "UPDATE audit.job_runs SET status = 'RUNNING', started_at = now() "
+                    "WHERE job_type = 'dbt' AND status = 'PENDING' RETURNING id"
+                )
             )
 
     async def append_logs(self, job_id: UUID, lines: list[dict[str, Any]]) -> None:
@@ -749,22 +801,27 @@ class JobStore:
         exit_code: int | None,
         metadata: dict[str, Any],
     ) -> None:
+        """Store the final status. An ingestion SUCCESS enqueues a dbt build in
+        the same transaction (D-a), whether the job ends live or in
+        reconciliation."""
         async with self._engine.begin() as conn:
-            await conn.execute(
+            job_type = await conn.scalar(
                 text(
                     "UPDATE audit.job_runs SET status = :status, failure_reason = :reason, "
                     "exit_code = :exit_code, metadata = metadata || CAST(:metadata AS jsonb), "
                     "finished_at = now() "
-                    "WHERE id = :id AND status IN ('PENDING', 'RUNNING')"
+                    "WHERE id = :id AND status IN ('PENDING', 'RUNNING') RETURNING job_type"
                 ),
                 {
                     "status": status,
                     "reason": reason,
                     "exit_code": exit_code,
-                    "metadata": json.dumps(metadata),
+                    "metadata": json.dumps(metadata, allow_nan=False),
                     "id": job_id,
                 },
             )
+            if job_type == JOB_TYPE_INGEST and status == SUCCESS:
+                await _enqueue_dbt(conn, {"job_id": str(job_id)}, "dag", None)
 
     async def active(self) -> list[ActiveJob]:
         async with self._engine.connect() as conn:
@@ -773,12 +830,56 @@ class JobStore:
                     text(
                         "SELECT j.id, j.status, j.started_at, "
                         "coalesce((SELECT max(seq) FROM audit.job_logs l "
-                        "WHERE l.job_run_id = j.id), 0) "
+                        "WHERE l.job_run_id = j.id), 0), j.job_type, j.container_name "
                         "FROM audit.job_runs j WHERE j.status IN ('PENDING', 'RUNNING')"
                     )
                 )
             ).all()
         return [ActiveJob(*row) for row in rows]
+
+
+async def _lock_dbt_queue(conn: Any) -> None:
+    """Serialize enqueue and claim until the caller's transaction ends."""
+    await conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": DBT_QUEUE_LOCK_KEY})
+
+
+async def _enqueue_dbt(
+    conn: Any, requester: dict[str, str], trigger_type: str, triggered_by: UUID | None
+) -> Enqueued:
+    """Join the PENDING dbt job or create one, in the caller's transaction (D-a).
+
+    The first requester sets the row's trigger_type and triggered_by. Up to
+    MAX_DBT_REQUESTERS requesters are listed; requested_count counts them all.
+    """
+    await _lock_dbt_queue(conn)
+    pending = await conn.scalar(
+        text(
+            "UPDATE audit.job_runs SET args = jsonb_set("
+            "  CASE WHEN jsonb_array_length(coalesce(args -> 'requested_by', '[]'::jsonb)) < :cap"
+            "    THEN jsonb_set(args, '{requested_by}',"
+            "      coalesce(args -> 'requested_by', '[]'::jsonb) || CAST(:requester AS jsonb))"
+            "    ELSE args END,"
+            "  '{requested_count}',"
+            "  to_jsonb(coalesce((args ->> 'requested_count')::int, 0) + 1)) "
+            "WHERE job_type = 'dbt' AND status = 'PENDING' RETURNING id"
+        ),
+        {"cap": MAX_DBT_REQUESTERS, "requester": json.dumps([requester])},
+    )
+    if pending is not None:
+        return Enqueued(pending, coalesced=True)
+    created = await conn.scalar(
+        text(
+            "INSERT INTO audit.job_runs "
+            "(job_type, source_name, status, trigger_type, triggered_by, args) "
+            "VALUES ('dbt', NULL, 'PENDING', :trigger, :user, CAST(:args AS jsonb)) RETURNING id"
+        ),
+        {
+            "trigger": trigger_type,
+            "user": triggered_by,
+            "args": json.dumps({"requested_by": [requester], "requested_count": 1}),
+        },
+    )
+    return Enqueued(created, coalesced=False)
 
 
 # --- The orchestrator --------------------------------------------------------
@@ -793,6 +894,7 @@ class _Monitor:
     container_id: str
     skip_seq: int
     deadline: datetime | None  # None: the container has already exited
+    job_type: str = JOB_TYPE_INGEST
     timed_out: bool = False
     kill_started: bool = False
 
@@ -819,6 +921,7 @@ class Orchestrator:
         self._reconcile_needed = True
         self._maintenance: asyncio.Task | None = None
         self._reconcile_lock = asyncio.Lock()
+        self._queue_checks: set[asyncio.Task] = set()
         self.redactor = Redactor(_secret_values(settings))
 
     # -- readiness ---------------------------------------------------------
@@ -879,6 +982,7 @@ class Orchestrator:
             return
         if self._reconcile_needed and await self.reconcile():
             self._reconcile_needed = False
+        await self.check_dbt_queue()  # e.g. a job queued while Docker was down
 
     async def _maintain(self) -> None:
         while True:
@@ -894,7 +998,11 @@ class Orchestrator:
     async def stop(self) -> None:
         """Stop following containers. Running workers keep running; the next
         backend start re-attaches them (reconciliation)."""
-        tasks = [t for t in (self._maintenance, *self._monitors.values()) if t is not None]
+        tasks = [
+            t
+            for t in (self._maintenance, *self._monitors.values(), *self._queue_checks)
+            if t is not None
+        ]
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -963,6 +1071,71 @@ class Orchestrator:
         logger.info("job %s: started %s", job_id, spec.create["name"])
         deadline = started_at + timedelta(seconds=self._settings.job_timeout_seconds)
         self._watch(_Monitor(job_id, container_id, 0, deadline))
+
+    # -- the dbt queue -----------------------------------------------------
+
+    async def enqueue_dbt(self, triggered_by: UUID) -> Enqueued:
+        """Queue a manual dbt build (D-e); 503 while the launcher is not ready."""
+        if not self.available or not await self.ping():
+            raise OrchestratorUnavailable
+        enqueued = await self._store.enqueue_dbt("manual", triggered_by)
+        self._schedule_queue_check()
+        return enqueued
+
+    def _schedule_queue_check(self) -> None:
+        task = asyncio.create_task(self.check_dbt_queue(), name="heron-dbt-queue")
+        self._queue_checks.add(task)
+        task.add_done_callback(self._queue_checks.discard)
+
+    async def check_dbt_queue(self) -> UUID | None:
+        """Claim and launch the queued dbt job, if any and none runs (D-b).
+
+        The claim and its registration as launching happen under the
+        reconciliation lock, so no pass sees the claimed RUNNING job without
+        its container. Returns the launched job id.
+        """
+        if not self.available or not await self.ping():
+            return None
+        async with self._reconcile_lock:
+            try:
+                job_id = await self._store.claim_dbt()
+            except Exception as exc:
+                logger.error("orchestrator: dbt queue check failed (%s)", type(exc).__name__)
+                return None
+            if job_id is None:
+                return None
+            self._launching.add(job_id)
+        try:
+            await self._launch_dbt(job_id)
+        finally:
+            self._launching.discard(job_id)
+        return job_id
+
+    async def _launch_dbt(self, job_id: UUID) -> None:
+        gateway, project, networks = self._gateway, self._project, self._networks
+        container_id: str | None = None
+        try:
+            if gateway is None or project is None or networks is None:
+                raise OrchestratorUnavailable
+            spec = build_dbt_launch_spec(self._settings, project, networks, job_id)
+            validate_launch_spec(spec, self._settings, project, networks, job_id, JOB_TYPE_DBT)
+            container_id = await self._call(gateway.create_container, spec.create)
+            for network in spec.connect:  # none: data only
+                await self._call(gateway.connect_network, network, container_id)
+            await self._call(gateway.start, container_id)
+        except Exception as exc:
+            logger.error("job %s: dbt launch failed (%s)", job_id, type(exc).__name__)
+            if container_id is not None and gateway is not None:
+                await self._remove(container_id)
+            if not await self._finalize(job_id, FAILED, LAUNCH_FAILED, None, None):
+                self.request_reconcile()
+            self._schedule_queue_check()  # a build queued meanwhile still runs
+            return
+        started_at = self._clock()
+        await self._mark_running(job_id, started_at, spec.create["name"])
+        logger.info("job %s: started %s", job_id, spec.create["name"])
+        deadline = started_at + timedelta(seconds=self._settings.job_timeout_seconds)
+        self._watch(_Monitor(job_id, container_id, 0, deadline, JOB_TYPE_DBT))
 
     # -- monitoring --------------------------------------------------------
 
@@ -1078,10 +1251,13 @@ class Orchestrator:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(asyncio.shield(killer), KILL_RETRY_SECONDS)
             killer.cancel()
-        result = parse_result(capture.last_stdout, monitor.job_id, self.redactor)
+        parser = parse_dbt_result if monitor.job_type == JOB_TYPE_DBT else parse_result
+        result = parser(capture.last_stdout, monitor.job_id, self.redactor)
         status, reason = decide(exit_code, result, monitor.timed_out)
         if await self._finalize(monitor.job_id, status, reason, exit_code, result):
             await self._remove(monitor.container_id)
+            # A dbt job ended, or an ingestion success queued one.
+            self._schedule_queue_check()
         else:
             # Keep the exited container: the next reconciliation finalizes the
             # job from it with its real outcome.
@@ -1122,7 +1298,10 @@ class Orchestrator:
         failed then, and the caller retries. Passes never overlap.
         """
         async with self._reconcile_lock:
-            return await self._reconcile()
+            done = await self._reconcile()
+        if done:
+            self._schedule_queue_check()
+        return done
 
     async def _reconcile(self) -> bool:
         gateway, project = self._gateway, self._project
@@ -1140,6 +1319,8 @@ class Orchestrator:
             job_id, started_at, max_seq = job.id, job.started_at, job.max_seq
             if job_id in self._monitors or job_id in self._launching:
                 continue
+            if job.queued_dbt:
+                continue  # waiting in the queue, not lost (D-b)
             container = by_job.get(str(job_id))
             if container is None or container.status == "created":
                 if container is not None:
@@ -1153,10 +1334,10 @@ class Orchestrator:
                 await self._mark_running(job_id, started, container.name)
                 deadline = started + timedelta(seconds=self._settings.job_timeout_seconds)
                 logger.info("job %s: re-attached", job_id)
-                self._watch(_Monitor(job_id, container.id, max_seq or 0, deadline))
+                self._watch(_Monitor(job_id, container.id, max_seq or 0, deadline, job.job_type))
             else:
                 logger.info("job %s: finalizing an exited worker", job_id)
-                self._watch(_Monitor(job_id, container.id, max_seq or 0, None))
+                self._watch(_Monitor(job_id, container.id, max_seq or 0, None, job.job_type))
         for container in containers:
             if container.job_run_id not in active and not self._is_tracked(container.job_run_id):
                 logger.info("orchestrator: removing an orphan worker container")

@@ -180,6 +180,9 @@ def live(stack: ComposeStack) -> Iterator[Live]:
         opened.stub_url = f"http://{control.stdout.strip()}"
         yield opened
     finally:
+        # Every ingestion SUCCESS queues a dbt build (IP-0004 D-i): let the
+        # backend finish it before the container count below.
+        stack.wait_jobs_idle()
         with stack.connect("app_writer") as conn:
             # Manual jobs here reference the seed users (triggered_by), and
             # test_user_seed deletes and re-creates those users later.
