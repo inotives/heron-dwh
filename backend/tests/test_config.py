@@ -337,6 +337,8 @@ def test_worker_settings_load(env) -> None:
         ("DEV_WORKSPACE_PATH", "/srv/../etc", "must be an absolute path"),
         ("DEV_WORKSPACE_PATH", "/srv/backend:/etc", "must be an absolute path"),
         ("DEV_WORKSPACE_PATH", "/srv/backend,readonly=false", "must be an absolute path"),
+        ("DEV_WORKSPACE_PATH", "/", "must be the absolute path of the repository"),
+        ("DEV_WORKSPACE_PATH", "/var/run", "must be the absolute path of the repository"),
         ("INGEST_SCHEDULE_COINGECKO", "every day", "is not a valid 5-field cron expression"),
         ("INGEST_SCHEDULE_YAHOO_FINANCE", "61 1 * * *", "is not a valid 5-field cron"),
         ("INGEST_LOOKBACK_DAYS", "0", "is invalid"),

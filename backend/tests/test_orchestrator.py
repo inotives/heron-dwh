@@ -357,6 +357,7 @@ class Script:
     exit_code: int = 0
     block_until_killed: bool = False
     stream_error: bool = False
+    cut_once: bool = False  # the stream ends once while the worker still runs
 
 
 class FakeGateway:
@@ -374,6 +375,7 @@ class FakeGateway:
         self.created_networks: list[str] = []
         self.fail: set[str] = set()
         self._killed = threading.Event()
+        self.follows: dict[str, int] = {}
 
     def _check(self, op: str) -> None:
         if op in self.fail:
@@ -419,11 +421,19 @@ class FakeGateway:
 
     def log_frames(self, cid: str):
         script = self.scripts.get(self.containers[cid].job_run_id, Script())
+        self.follows[cid] = self.follows.get(cid, 0) + 1
+        if script.cut_once and self.follows[cid] == 1:
+            yield from script.lines[:1]
+            yield (STDOUT, b"half a li")  # cut mid-line
+            return
         yield from script.lines
         if script.stream_error:
             raise ConnectionError(f"stream broke {INGEST}")
         if script.block_until_killed:
             self._killed.wait(5)
+        info = self.containers.get(cid)
+        if info is not None:
+            self.containers[cid] = replace(info, status="exited")
 
     def wait(self, cid: str) -> int:
         self._check("wait")
@@ -784,3 +794,56 @@ async def test_stop_leaves_running_workers_alone() -> None:
     assert store.jobs[job_id]["status"] == "RUNNING"
     assert gateway.removed == []
     assert gateway.killed == []
+
+
+# --- Review round 1 (T-0005) ---------------------------------------------------
+
+
+async def test_a_failed_finalize_keeps_the_container_for_reconciliation() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    job_id = uuid4()
+    store.create = _fixed_id(store, job_id)
+    gateway.scripts[str(job_id)] = Script([(STDOUT, _result(job_id).encode() + b"\n")])
+    real_finalize = store.finalize
+    calls = 0
+
+    async def flaky(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("db blip")
+        await real_finalize(*args)
+
+    store.finalize = flaky
+    await orch.submit(SourceName.COINGECKO, "manual", None)
+    await _settle(orch)
+    assert store.jobs[job_id]["status"] == "RUNNING"
+    assert gateway.removed == []  # the outcome is still in the container
+    await orch.tick()  # reconciliation was requested
+    await _settle(orch)
+    assert (store.jobs[job_id]["status"], store.jobs[job_id]["exit_code"]) == ("SUCCESS", 0)
+    assert gateway.removed == [f"c-{job_id}"]
+
+
+async def test_a_stream_cut_while_running_is_followed_again() -> None:
+    job, gateway, job_id = await _run(
+        lambda j: Script(
+            [
+                (STDERR, b"first\n"),
+                (STDOUT, b"half a line\n"),
+                (STDOUT, _result(j).encode() + b"\n"),
+            ],
+            cut_once=True,
+        )
+    )
+    assert job["status"] == "SUCCESS"
+    assert gateway.follows[f"c-{job_id}"] == 2
+
+
+async def test_validator_ties_vendor_url_variables_to_the_setting() -> None:
+    job_id = uuid4()
+    allowed = _settings(heron_allow_vendor_url_override=True, coingecko_base_url="http://stub:8080")
+    spec = _spec(job_id, settings=allowed)
+    with pytest.raises(LaunchSpecError):
+        validate_launch_spec(spec, SETTINGS, PROJECT, NETWORKS, job_id)

@@ -62,7 +62,8 @@ class Coordinator:
                 await conn.close()
             return False
         if not got:
-            await conn.close()
+            with contextlib.suppress(Exception):
+                await conn.close()
             logger.warning("coordinator: lock is held by another backend process")
             return False
         self._conn = conn
@@ -98,7 +99,10 @@ class Coordinator:
     async def _loop(self) -> None:
         while True:
             await asyncio.sleep(self._interval)
-            await self.check()
+            try:
+                await self.check()
+            except Exception as exc:  # keep checking: one failure must not end the loop
+                logger.error("coordinator: check failed (%s)", type(exc).__name__)
 
     async def start(self) -> None:
         await self.check()

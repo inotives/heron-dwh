@@ -285,7 +285,9 @@ def validate_launch_spec(
     _require(isinstance(env, dict), "environment not allowed")
     allowed_env = WORKER_ENV_BASE
     if env.get("HERON_SOURCE") == SourceName.COINGECKO.value:
-        allowed_env = allowed_env | WORKER_ENV_COINGECKO
+        allowed_env = allowed_env | {"COINGECKO_API_KEY"}
+        if settings.heron_allow_vendor_url_override:
+            allowed_env = allowed_env | WORKER_ENV_COINGECKO
     _require(set(env) <= allowed_env, "environment not allowed")
     _require(WORKER_ENV_BASE - {"HOME", "XDG_CACHE_HOME"} <= set(env), "environment incomplete")
     _require(env["HERON_JOB_RUN_ID"] == str(job_id), "environment not allowed")
@@ -366,6 +368,8 @@ def _text(value: Any, redactor: Redactor) -> str | None:
         return None
     if not isinstance(value, str):
         raise TypeError
+    # Lone surrogates cannot be stored in jsonb.
+    value = value.encode("utf-8", errors="replace").decode("utf-8")
     return redactor.clean(value)[:MAX_RESULT_TEXT]
 
 
@@ -577,6 +581,7 @@ class _Monitor:
     skip_seq: int
     deadline: datetime | None  # None: the container has already exited
     timed_out: bool = False
+    kill_started: bool = False
 
 
 class Orchestrator:
@@ -600,6 +605,7 @@ class Orchestrator:
         self._launching: set[UUID] = set()
         self._reconcile_needed = True
         self._maintenance: asyncio.Task | None = None
+        self._reconcile_lock = asyncio.Lock()
         self.redactor = Redactor(_secret_values(settings))
 
     # -- readiness ---------------------------------------------------------
@@ -707,6 +713,11 @@ class Orchestrator:
         self._launching.add(job_id)
         try:
             await self._launch(job_id, source, days)
+        except asyncio.CancelledError:
+            # Cancelled mid-launch (request cancelled, shutdown): the next
+            # reconciliation settles the job from what Docker shows.
+            self.request_reconcile()
+            raise
         finally:
             self._launching.discard(job_id)
         return job_id
@@ -727,7 +738,8 @@ class Orchestrator:
             logger.error("job %s: launch failed (%s)", job_id, type(exc).__name__)
             if container_id is not None and gateway is not None:
                 await self._remove(container_id)
-            await self._finalize(job_id, FAILED, LAUNCH_FAILED, None, None)
+            if not await self._finalize(job_id, FAILED, LAUNCH_FAILED, None, None):
+                self.request_reconcile()
             return
         started_at = self._clock()
         try:
@@ -751,6 +763,7 @@ class Orchestrator:
         delay = (monitor.deadline - self._clock()).total_seconds()
         if delay > 0:
             await asyncio.sleep(delay)
+        monitor.kill_started = True
         while True:
             try:
                 monitor.timed_out = bool(await self._call(self._gateway.kill, monitor.container_id))
@@ -816,11 +829,25 @@ class Orchestrator:
             else None
         )
         try:
-            await self._follow(monitor, capture)
+            while True:
+                await self._follow(monitor, capture)
+                info = await self._call(self._gateway.inspect, monitor.container_id)
+                if info is None or not info.running:
+                    break
+                # The stream ended while the worker still runs (docker-proxy
+                # cuts idle connections after 10 minutes): follow again. Docker
+                # replays the whole log (json-file driver, no rotation), so
+                # skip the complete lines already seen; a half-read line is
+                # read again whole.
+                capture = LogCapture(self.redactor, skip_seq=capture.seq)
             exit_code = await self._call(self._gateway.wait, monitor.container_id)
         except asyncio.CancelledError:
+            if killer is not None:
+                killer.cancel()
             raise  # backend shutdown: the worker keeps running; reconcile re-attaches
         except Exception as exc:
+            if killer is not None:
+                killer.cancel()
             # A Docker error never fails the job: leave it and the container
             # for reconciliation.
             logger.error(
@@ -828,13 +855,20 @@ class Orchestrator:
             )
             self.request_reconcile()
             return
-        finally:
-            if killer is not None:
-                killer.cancel()
+        if killer is not None:
+            if monitor.kill_started and not killer.done():
+                # The kill is in flight: let it report whether it stopped the worker.
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(killer), KILL_RETRY_SECONDS)
+            killer.cancel()
         result = parse_result(capture.last_stdout, monitor.job_id, self.redactor)
         status, reason = decide(exit_code, result, monitor.timed_out)
-        await self._finalize(monitor.job_id, status, reason, exit_code, result)
-        await self._remove(monitor.container_id)
+        if await self._finalize(monitor.job_id, status, reason, exit_code, result):
+            await self._remove(monitor.container_id)
+        else:
+            # Keep the exited container: the next reconciliation finalizes the
+            # job from it with its real outcome.
+            self.request_reconcile()
 
     async def _remove(self, container_id: str) -> None:
         try:
@@ -851,15 +885,16 @@ class Orchestrator:
         reason: str | None,
         exit_code: int | None,
         result: dict | None,
-    ) -> None:
+    ) -> bool:
+        """Store the final status; False when the database write failed."""
         metadata = {"result": result} if result is not None else {}
         try:
             await self._store.finalize(job_id, status, reason, exit_code, metadata)
         except Exception as exc:
-            # Accepted limit: the job stays active until the next start reconciles it.
             logger.error("job %s: could not finalize (%s)", job_id, type(exc).__name__)
-            return
+            return False
         logger.info("job %s: %s%s", job_id, status, f" ({reason})" if reason else "")
+        return True
 
     # -- reconciliation ----------------------------------------------------
 
@@ -867,8 +902,12 @@ class Orchestrator:
         """Settle PENDING and RUNNING jobs left by an earlier backend process.
 
         Returns False when Docker or the database did not answer; nothing is
-        failed then, and the caller retries.
+        failed then, and the caller retries. Passes never overlap.
         """
+        async with self._reconcile_lock:
+            return await self._reconcile()
+
+    async def _reconcile(self) -> bool:
         gateway, project = self._gateway, self._project
         if gateway is None or project is None:
             return False
@@ -889,7 +928,8 @@ class Orchestrator:
                 if container is not None:
                     await self._remove(container.id)
                 logger.warning("job %s: container lost", job_id)
-                await self._finalize(job_id, FAILED, CONTAINER_LOST, None, None)
+                if not await self._finalize(job_id, FAILED, CONTAINER_LOST, None, None):
+                    return False
                 continue
             if container.running:
                 started = started_at or self._clock()

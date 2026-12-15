@@ -137,6 +137,10 @@ class Settings(BaseSettings):
         path = PurePosixPath(value)
         if not path.is_absolute() or ".." in path.parts or ":" in value or "," in value:
             raise ValueError("must be an absolute path without '..', ':' or ','")
+        # Only the repository's backend/ folder may be mounted into workers;
+        # never "/" or a folder that could hold the Docker socket (D7).
+        if path.name != "backend":
+            raise ValueError("must be the absolute path of the repository's backend/ folder")
         return str(path)
 
     @field_validator("ingest_schedule_coingecko", "ingest_schedule_yahoo_finance")
