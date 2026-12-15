@@ -14,7 +14,12 @@ from fastapi.routing import APIRoute
 from src.api.v1 import jobs
 from src.api.v1.common import get_app_writer, require_data_engineer
 from src.core.auth import AuthMethod, CurrentUser, Role
-from src.core.orchestrator import JobAlreadyActive, NoActiveMappings, OrchestratorUnavailable
+from src.core.orchestrator import (
+    Enqueued,
+    JobAlreadyActive,
+    NoActiveMappings,
+    OrchestratorUnavailable,
+)
 
 ENGINEER = CurrentUser(
     id=uuid4(),
@@ -36,6 +41,12 @@ class FakeOrchestrator:
         if self.error is not None:
             raise self.error
         return UUID(int=7)
+
+    async def enqueue_dbt(self, triggered_by) -> Enqueued:
+        self.calls.append(("dbt", triggered_by))
+        if self.error is not None:
+            raise self.error
+        return Enqueued(UUID(int=9), coalesced=len(self.calls) > 1)
 
 
 @pytest.fixture
@@ -114,6 +125,7 @@ async def test_trigger_refusals(client, error, code, detail) -> None:
         ("GET", "/api/v1/jobs?limit=201", None),
         ("GET", "/api/v1/jobs?status=DONE", None),
         ("GET", "/api/v1/jobs?source=binance", None),
+        ("GET", "/api/v1/jobs?job_type=report", None),
         ("GET", "/api/v1/jobs/not-a-uuid", None),
         ("GET", f"/api/v1/jobs/{uuid4()}/logs?after_seq=-1", None),
         ("GET", f"/api/v1/jobs/{uuid4()}/logs?limit=0", None),
@@ -132,6 +144,7 @@ def test_every_job_route_requires_data_engineer() -> None:
     routes = [route for route in jobs.router.routes if isinstance(route, APIRoute)]
     assert {route.path for route in routes} == {
         "/api/v1/sources/{source}/trigger",
+        "/api/v1/dbt/trigger",
         "/api/v1/jobs",
         "/api/v1/jobs/{job_id}",
         "/api/v1/jobs/{job_id}/logs",
@@ -143,3 +156,30 @@ def test_every_job_route_requires_data_engineer() -> None:
 def test_job_response_has_no_container_internals() -> None:
     fields = set(jobs.JobResponse.model_fields)
     assert not fields & {"environment", "env", "args", "metadata", "labels", "image"}
+
+
+async def test_dbt_trigger_queues_a_build_for_the_caller(client) -> None:
+    app, http = client
+    async with http:
+        first = await http.post("/api/v1/dbt/trigger")
+        second = await http.post("/api/v1/dbt/trigger")
+    assert (first.status_code, second.status_code) == (202, 202)
+    assert first.json()["id"] == second.json()["id"] == str(UUID(int=9))  # coalesced
+    assert app.state.orchestrator.calls == [("dbt", ENGINEER.id), ("dbt", ENGINEER.id)]
+
+
+async def test_dbt_trigger_answers_503_while_the_launcher_is_down(client) -> None:
+    app, http = client
+    app.state.orchestrator = FakeOrchestrator(OrchestratorUnavailable())
+    async with http:
+        response = await http.post("/api/v1/dbt/trigger")
+    assert (response.status_code, response.json()["detail"]) == (503, "job launcher unavailable")
+
+
+async def test_dbt_trigger_takes_no_parameters(client) -> None:
+    app, http = client
+    async with http:
+        response = await http.post("/api/v1/dbt/trigger", json={"select": "fct_daily_ohlcv"})
+    # The body is ignored: every build is a full dbt build (D-e).
+    assert response.status_code == 202
+    assert app.state.orchestrator.calls == [("dbt", ENGINEER.id)]

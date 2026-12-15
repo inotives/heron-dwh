@@ -1,4 +1,7 @@
-"""Ingestion triggers, job runs and job logs for ``data_engineer``+ (IP-0003).
+"""Ingestion and dbt triggers, job runs and job logs for ``data_engineer``+.
+
+IP-0003 added ingestion triggers; IP-0004 adds ``POST /api/v1/dbt/trigger``,
+which queues a full ``dbt build`` into the coalescing dbt queue.
 
 Reads use the ``app_writer`` pool (D8). Triggers accept a login JWT or a PAT,
 so scripts can start runs. Responses carry only the job record and its stored
@@ -130,10 +133,41 @@ async def trigger(
     return job
 
 
+@router.post(
+    "/dbt/trigger",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=JobResponse,
+)
+async def trigger_dbt(
+    engine: AppWriter,
+    orchestrator: Annotated[Orchestrator, Depends(get_orchestrator)],
+    user: Annotated[CurrentUser, Depends(require_data_engineer)],
+) -> JobResponse:
+    """Queue a full ``dbt build`` (IP-0004 D-e). Returns the queued dbt job: the
+    existing ``PENDING`` one when the request joined it. ``503`` while Docker or
+    the coordinator lock is unavailable."""
+    try:
+        enqueued = await orchestrator.enqueue_dbt(user.id)
+    except OrchestratorUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="job launcher unavailable"
+        ) from None
+    logger.info(
+        "manual dbt build %s job %s",
+        "joined" if enqueued.coalesced else "queued as",
+        enqueued.job_id,
+    )
+    job = await load_job(engine, enqueued.job_id)
+    if job is None:  # pragma: no cover - the row was just written
+        raise not_found()
+    return job
+
+
 @router.get("/jobs", response_model=list[JobResponse])
 async def list_jobs(
     engine: AppWriter,
     source: SourceName | None = None,
+    job_type: Annotated[str | None, Query(pattern="^(ingest|dbt)$")] = None,
     job_status: Annotated[
         str | None, Query(alias="status", pattern="^(PENDING|RUNNING|SUCCESS|FAILED)$")
     ] = None,
@@ -145,11 +179,13 @@ async def list_jobs(
             text(
                 f"SELECT {_JOB_COLUMNS} FROM audit.job_runs"  # noqa: S608 - fixed columns
                 " WHERE (CAST(:source AS text) IS NULL OR source_name = :source)"
+                " AND (CAST(:job_type AS text) IS NULL OR job_type = :job_type)"
                 " AND (CAST(:status AS text) IS NULL OR status = :status)"
                 " ORDER BY created_at DESC, id LIMIT :limit"
             ),
             {
                 "source": source.value if source else None,
+                "job_type": job_type,
                 "status": job_status,
                 "limit": limit,
             },
