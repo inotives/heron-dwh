@@ -314,7 +314,7 @@ heron-dwh/
 | **Phase 0** | Monorepo Scaffolding & Infrastructure Baseline | `Completed` | Docker Compose, Postgres RBAC, `uv`, `dbt`, Next.js shell | Accepted 2026-12-13 (PR #2) |
 | **Phase 1** | Core Auth, Extensible Identity & Application RBAC | `Completed` | Bearer auth, `users`/`auth_accounts`, 3 roles, seed users, `/mcp` auth | Accepted 2026-12-14 (IP-0002, PR #11) |
 | **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Completed` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | Accepted 2026-12-15 (IP-0003, PR #18) |
-| **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Not Started` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | — |
+| **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Completed` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | Accepted 2026-12-16 (IP-0004) |
 | **Phase 4** | Unified Domain REST API & FastMCP Agent Server | `Not Started` | `mcp_reader` repos, domain REST endpoints, FastMCP tools | — |
 | **Phase 5** | Frontend UI, D3.js Charts, Admin Consoles & CI/CD | `Not Started` | OpenAPI types, D3 charts, Engineering & User Admin UIs, GitHub Actions | — |
 | **Phase 6** | Trades, Portfolio PnL & OIDC/OAuth SSO *(Future)* | `Deferred` | Trades source, `fct_trades`, `aggr_financial_daily_pnl`, OIDC/OAuth | — |
@@ -402,6 +402,7 @@ heron-dwh/
   * Concurrent ingestion completions coalesce without dropping a dbt refresh.
   * A forced `yahoo_finance` failure does not prevent `coingecko` ingestion or its downstream dbt build.
   * `mcp_reader` can query `mart.*` and remains blocked from `raw`/`staging`/`intermediate`.
+* **Completion note (2026-12-16):** Accepted by the human (IP-0004). Every Exit Criterion was verified after the final change: the integration suite (792 tests, including `test_phase3_exit_criteria.py`) runs real ingestion and dbt workers through `docker-proxy` against a stub vendor in a disposable Compose project. It covers an ingestion run that queues a `dbt build` which populates `mart.*` and passes its tests, coalescing of concurrent completions, a forced `yahoo_finance` failure that leaves `coingecko` and its dbt build unaffected, and `mcp_reader` reading `mart.*` but blocked from `raw`, `staging` and `intermediate`. Unit tests (556), ruff, `dbt parse`, eslint and `tsc --noEmit` pass; gitleaks finds no secrets in the history. The live check against the real vendors is manual and was not run by the agent. The phase was rescoped to simple sources; decisions D38–D45 were added, and cross-source price resolution and the remaining marts move to Phase 4. Follow-ups: BL-0013, BL-0014.
 
 ---
 
