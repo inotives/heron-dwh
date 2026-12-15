@@ -15,7 +15,7 @@ from src.core.auth import AuthMethod, CurrentUser, Role, get_current_user
 from src.core.config import APP_WRITER_ROLE, MCP_READER_ROLE, load_settings
 from src.core.db import _create_engine
 from src.main import app, lifespan
-from tests.integration.conftest import DB_NAME, ComposeStack
+from tests.integration.conftest import DB_NAME, UNREACHABLE_DOCKER_HOST, ComposeStack
 
 pytestmark = pytest.mark.integration
 
@@ -33,6 +33,7 @@ def backend_env(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("JWT_TTL_MINUTES", raising=False)
     monkeypatch.delenv("MIGRATOR_PASSWORD", raising=False)
+    monkeypatch.setenv("DOCKER_HOST", UNREACHABLE_DOCKER_HOST)
 
 
 @pytest.fixture(autouse=True)
@@ -65,11 +66,14 @@ async def test_health_ok_against_test_database(backend_env) -> None:
         details = await client.get("/api/v1/health/details")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
-    assert details.status_code == 200
+    # Pools are fine; Docker is unreachable here, so details are degraded
+    # while the public check stays 200 (a Docker outage never restarts the backend).
+    assert details.status_code == 503
     assert {name: pool["ok"] for name, pool in details.json()["pools"].items()} == {
         APP_WRITER_ROLE: True,
         MCP_READER_ROLE: True,
     }
+    assert details.json()["docker"]["ok"] is False
 
 
 @pytest.mark.parametrize("broken_role", [APP_WRITER_ROLE, MCP_READER_ROLE])

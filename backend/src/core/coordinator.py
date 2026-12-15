@@ -33,7 +33,7 @@ class Coordinator:
     ) -> None:
         self._engine = engine
         self._interval = interval
-        self._on_acquired = on_acquired
+        self.on_acquired = on_acquired
         self._conn: AsyncConnection | None = None
         self._task: asyncio.Task | None = None
         self.held = False
@@ -89,9 +89,9 @@ class Coordinator:
         if await self._try_acquire():
             self.held = True
             logger.info("coordinator: lock %s", "re-acquired" if was_held else "acquired")
-            if self._on_acquired is not None:
+            if self.on_acquired is not None:
                 try:
-                    await self._on_acquired()
+                    await self.on_acquired()
                 except Exception as exc:
                     logger.error("coordinator: on-acquire step failed (%s)", type(exc).__name__)
         return self.held

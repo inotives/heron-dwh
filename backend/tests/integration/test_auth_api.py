@@ -19,7 +19,13 @@ import pytest
 from src.core.login_limiter import LOGIN_WINDOW_SECONDS, LoginLimiter
 from src.core.security import hash_pat, issue_access_token
 from src.main import app, lifespan
-from tests.integration.conftest import DB_NAME, SEED_ACCOUNTS, ComposeStack, running_lifespan
+from tests.integration.conftest import (
+    DB_NAME,
+    SEED_ACCOUNTS,
+    UNREACHABLE_DOCKER_HOST,
+    ComposeStack,
+    running_lifespan,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -136,6 +142,7 @@ async def open_api(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> Asyn
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("JWT_TTL_MINUTES", raising=False)
     monkeypatch.delenv("MIGRATOR_PASSWORD", raising=False)
+    monkeypatch.setenv("DOCKER_HOST", UNREACHABLE_DOCKER_HOST)
     clock = Clock()
     async with running_lifespan(lifespan, app):
         app.state.login_limiter = LoginLimiter(clock=clock)
@@ -257,16 +264,18 @@ async def _call(api: Api, method: str, path: str, body, headers) -> httpx.Respon
     ("role", "details", "admin"),
     [
         ("data_analyst", 403, [403] * 5),
-        ("data_engineer", 200, [403] * 5),
-        ("super_admin", 200, SUPER_ADMIN_STATUS),
+        # Allowed, and degraded: in-process tests run without Docker.
+        ("data_engineer", 503, [403] * 5),
+        ("super_admin", 503, SUPER_ADMIN_STATUS),
     ],
 )
 async def test_role_matrix(api: Api, role: str, details: int, admin: list[int]) -> None:
     headers = await api.seed_headers(role)
     response = await api.client.get("/api/v1/health/details", headers=headers)
     assert response.status_code == details
-    if details == 200:
+    if details == 503:
         assert set(response.json()["pools"]) == {"app_writer", "mcp_reader"}
+        assert response.json()["docker"]["ok"] is False
     else:
         assert response.json() == {"detail": "forbidden"}
     results = [await _call(api, m, p, b, headers) for m, p, b in ADMIN_CALLS]

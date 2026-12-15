@@ -105,6 +105,12 @@ def project_name() -> str:
     return name
 
 
+# In-process app tests run on the host. Point the orchestrator at a closed
+# port so they never touch the host's Docker; health details then report
+# Docker as down, as they would in a real outage.
+UNREACHABLE_DOCKER_HOST = "tcp://127.0.0.1:9"
+
+
 def _fake_secret(label: str) -> str:
     return f"test-secret-not-real-{label}-{secrets.token_hex(8)}"
 
