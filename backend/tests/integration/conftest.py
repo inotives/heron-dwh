@@ -219,11 +219,16 @@ class ComposeStack:
     def dbt(self, *args: str, timeout: float = 600) -> subprocess.CompletedProcess[str]:
         """Run the venv's dbt from the host as dbt_transformer on the published port.
 
-        Call `wait_dbt_idle()` first: a dbt worker of the test stack may be
+        Call `wait_jobs_idle()` first: a dbt worker of the test stack may be
         building the same relations. Output is redacted; dbt never sees another
         role's password.
         """
-        work = Path(tempfile.mkdtemp(prefix="heron-dbt-"))
+        with tempfile.TemporaryDirectory(prefix="heron-dbt-") as tmp:
+            return self._dbt_in(Path(tmp), args, timeout)
+
+    def _dbt_in(
+        self, work: Path, args: tuple[str, ...], timeout: float
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(work),
@@ -249,19 +254,22 @@ class ComposeStack:
         result.stderr = self.redact(result.stderr)
         return result
 
-    def wait_dbt_idle(self, timeout: float = 600) -> None:
-        """Wait until no dbt job of the test stack is PENDING or RUNNING."""
+    def wait_jobs_idle(self, timeout: float = 600) -> None:
+        """Wait until no job of the test stack (dbt or ingestion) is PENDING or RUNNING.
+
+        A running dbt job may build the same relations; a running ingestion
+        job may add a newer raw batch that the staging views would read.
+        """
         deadline = time.monotonic() + timeout
         while True:
             with self.connect("app_writer") as conn:
                 active = conn.execute(
-                    "SELECT count(*) FROM audit.job_runs"
-                    " WHERE job_type = 'dbt' AND status IN ('PENDING', 'RUNNING')"
+                    "SELECT count(*) FROM audit.job_runs WHERE status IN ('PENDING', 'RUNNING')"
                 ).fetchone()[0]
             if not active:
                 return
             if time.monotonic() > deadline:
-                raise AssertionError("a dbt job stayed active")
+                raise AssertionError("a job stayed active")
             time.sleep(2)
 
     def connect(self, role: str, password: str | None = None, **kwargs) -> psycopg.Connection:

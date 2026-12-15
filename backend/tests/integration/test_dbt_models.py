@@ -1,7 +1,7 @@
 """dbt models on fixed raw rows (IP-0004 T-0005, T-0006).
 
 The module inserts known raw rows as ingest_writer, runs `dbt build` from the
-host as dbt_transformer (after waiting for any dbt job of the test stack), and
+host as dbt_transformer (after waiting until no job of the test stack is active), and
 reads the results as dbt_transformer.
 
 - Catalogue staging keeps only the latest batch (`ingested_at`, then `id`).
@@ -98,6 +98,8 @@ def built(stack: ComposeStack) -> Iterator[dict]:
                     "native_coin_id": "ethereum",
                 },
                 {"id": "solana", "name": "Solana", "chain_identifier": None},
+                {"id": "huge", "name": "Huge", "chain_identifier": 1e30},
+                {"id": "fraction", "name": "Fraction", "chain_identifier": 1.5},
             ],
             0,
         )
@@ -113,6 +115,7 @@ def built(stack: ComposeStack) -> Iterator[dict]:
             asset,
             "IT-TICKER",
             [
+                _day("2026-12-02", 7.0),  # repeated date: the later row of a payload wins
                 _day("2026-12-02", 2.123456789, volume=12345678901234),
                 _day("2026-12-03", None),
             ],
@@ -120,7 +123,7 @@ def built(stack: ComposeStack) -> Iterator[dict]:
         )
         old_ticker = _insert_yahoo(conn, asset, "IT-OLD-TICKER", [_day("2026-12-01", 9.0)], 30)
         conn.commit()
-    stack.wait_dbt_idle()
+    stack.wait_jobs_idle()
     result = stack.dbt("build", "--select", *STAGING)
     yield {
         "result": result,
@@ -162,6 +165,8 @@ def test_platforms_keep_only_the_latest_batch(stack, built) -> None:
     )
     assert rows == [
         ("ethereum", "Ethereum", None, 1, "ethereum"),
+        ("fraction", "Fraction", None, None, None),
+        ("huge", "Huge", None, None, None),
         ("solana", "Solana", None, None, None),
     ]
 

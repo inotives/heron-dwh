@@ -5,11 +5,13 @@ models:
     description: >
       Daily OHLCV per asset and ticker from Yahoo Finance. Every batch is
       unpacked; for each (asset_id, external_id, price_date) the row of the
-      latest batch wins. Prices are NUMERIC(24,8); rows with a null close are
-      dropped.
+      latest batch wins (the last row for that date within one payload).
+      Prices are NUMERIC(24,8). Rows with a null close are dropped before
+      ranking, so a later null close never replaces an earlier real close.
     data_tests:
       - unique_combination_of_columns:
-          combination_of_columns: [asset_id, external_id, price_date]
+          arguments:
+            combination_of_columns: [asset_id, external_id, price_date]
     columns:
       - name: asset_id
         data_tests: [not_null]
