@@ -34,6 +34,7 @@ def settings(stack: ComposeStack) -> Settings:
         db_name=DB_NAME,
         app_writer_password=stack.passwords["app_writer"],
         mcp_reader_password=stack.passwords["mcp_reader"],
+        ingest_writer_password=stack.passwords["ingest_writer"],
         jwt_secret_key=stack.jwt_secret_key,
         **{key.lower(): value for key, value in stack.seed_env().items()},
     )

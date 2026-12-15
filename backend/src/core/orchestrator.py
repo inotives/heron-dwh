@@ -1,0 +1,975 @@
+"""Ephemeral worker orchestration (D4, D7, D11, D14, D17, D18).
+
+The orchestrator turns a job request into one hardened worker container and
+follows it to a final status:
+
+1. ``submit()`` checks that this backend holds the coordinator lock and Docker
+   is ready, that the source has an active mapping, and inserts a ``PENDING``
+   row in ``audit.job_runs`` (a partial unique index refuses a second active
+   job per source).
+2. ``_launch()`` builds the container from the fixed template, checks it with
+   ``validate_launch_spec()`` (fail closed), creates it on ``data``, connects
+   ``egress``, starts it, and marks the job ``RUNNING``.
+3. ``_monitor()`` follows the container's logs, writes redacted, capped lines
+   to ``audit.job_logs``, kills the container at the timeout, reads the exit
+   code and the last stdout line (the worker's result), finalizes the job, and
+   removes the container.
+
+Startup reconciliation re-attaches running containers, finalizes exited ones
+from their logs, and fails jobs whose container Docker confirms is gone. A
+Docker error never marks a job ``FAILED``: the step is retried.
+
+Nothing here logs or returns a container's environment, the launch spec, or
+exception text from Docker or the database; only exception type names.
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+import re
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from src.core.config import Settings
+from src.core.docker_gateway import (
+    JOB_RUN_LABEL,
+    JOB_TYPE_LABEL,
+    MANAGED_LABEL,
+    PROJECT_LABEL,
+    STDERR,
+    STDOUT,
+    ContainerInfo,
+    DockerGateway,
+)
+from src.core.redaction import Redactor
+from src.sources import SourceName
+
+logger = logging.getLogger(__name__)
+
+JOB_TYPE_INGEST: Final = "ingest"
+WORKER_USER: Final = "10001:10001"
+WORKER_COMMAND: Final = ("python", "-m", "src.worker", "ingest")
+TMPFS: Final = {"/tmp": "rw,noexec,nosuid,nodev,size=64m"}  # noqa: S108 - container path
+MEMORY_LIMIT: Final = 512 * 1024 * 1024
+NANO_CPUS: Final = 1_000_000_000
+PIDS_LIMIT: Final = 256
+WORKSPACE_MOUNT: Final = "/app"
+
+MAX_LOG_LINES: Final = 50_000
+LOG_TRUNCATED_LINE: Final = f"[log truncated: more than {MAX_LOG_LINES} lines]"
+MAX_PARTIAL_LINE_BYTES: Final = 1024 * 1024  # a longer line is cut into pieces
+MAX_RESULT_CHARS: Final = 1024 * 1024
+MAX_RESULT_ASSETS: Final = 1000
+MAX_RESULT_TEXT: Final = 200
+LOG_BATCH_LINES: Final = 500
+LOG_FLUSH_SECONDS: Final = 1.0
+MAINTENANCE_INTERVAL_SECONDS: Final = 30.0
+DOCKER_PING_TIMEOUT_SECONDS: Final = 5.0
+KILL_RETRY_SECONDS: Final = 30.0
+REFOLLOW_DELAY_SECONDS: Final = 1.0
+
+# The only variables a worker may receive (D17). COINGECKO_* only for coingecko.
+WORKER_ENV_BASE: Final = frozenset(
+    {
+        "DB_HOST",
+        "DB_PORT",
+        "DB_NAME",
+        "INGEST_WRITER_PASSWORD",
+        "HERON_JOB_RUN_ID",
+        "HERON_SOURCE",
+        "HERON_LOOKBACK_DAYS",
+        "HOME",
+        "XDG_CACHE_HOME",
+    }
+)
+WORKER_ENV_COINGECKO: Final = frozenset(
+    {"COINGECKO_API_KEY", "COINGECKO_BASE_URL", "HERON_ALLOW_VENDOR_URL_OVERRIDE"}
+)
+CREATE_KWARGS: Final = frozenset(
+    {
+        "image",
+        "command",
+        "name",
+        "environment",
+        "labels",
+        "user",
+        "privileged",
+        "cap_drop",
+        "security_opt",
+        "read_only",
+        "tmpfs",
+        "mem_limit",
+        "memswap_limit",
+        "nano_cpus",
+        "pids_limit",
+        "auto_remove",
+        "network",
+        "detach",
+        "tty",
+        "stdin_open",
+        "volumes",
+    }
+)
+
+PENDING: Final = "PENDING"
+RUNNING: Final = "RUNNING"
+SUCCESS: Final = "SUCCESS"
+FAILED: Final = "FAILED"
+WORKER_FAILED: Final = "worker_failed"
+INVALID_RESULT: Final = "invalid_result"
+TIMEOUT: Final = "timeout"
+LAUNCH_FAILED: Final = "launch_failed"
+CONTAINER_LOST: Final = "orchestrator_restarted_or_container_lost"
+ONE_ACTIVE_INDEX: Final = "job_runs_one_active_per_source"
+
+
+class OrchestratorUnavailable(RuntimeError):
+    """Docker, the networks, or the coordinator lock are not ready (503)."""
+
+
+class NoActiveMappings(RuntimeError):
+    """The source has no active asset mapping (409)."""
+
+
+class JobAlreadyActive(RuntimeError):
+    """The source already has a PENDING or RUNNING job (409)."""
+
+
+class LaunchSpecError(ValueError):
+    """The built launch spec is outside the fixed template (fail closed)."""
+
+
+class DockerStreamError(RuntimeError):
+    """Docker failed while following a container; the job is left for reconciliation."""
+
+
+# --- Launch template ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Networks:
+    data: str
+    egress: str
+
+
+@dataclass(frozen=True)
+class LaunchSpec:
+    """docker-py ``containers.create`` kwargs plus networks connected before start."""
+
+    create: dict[str, Any]
+    connect: tuple[str, ...]
+
+
+def container_name(project: str, job_id: UUID) -> str:
+    return f"{project}-job-worker-{job_id}"
+
+
+def worker_environment(
+    settings: Settings, source: SourceName, job_id: UUID, days: int
+) -> dict[str, str]:
+    """The worker's whole environment, from an explicit list (D17)."""
+    env = {
+        "DB_HOST": settings.db_host,
+        "DB_PORT": str(settings.db_port),
+        "DB_NAME": settings.db_name,
+        "INGEST_WRITER_PASSWORD": settings.ingest_writer_password.get_secret_value(),
+        "HERON_JOB_RUN_ID": str(job_id),
+        "HERON_SOURCE": source.value,
+        "HERON_LOOKBACK_DAYS": str(days),
+        "HOME": "/tmp",  # noqa: S108 - the worker's tmpfs
+        "XDG_CACHE_HOME": "/tmp",  # noqa: S108
+    }
+    if source is SourceName.COINGECKO:
+        key = settings.coingecko_api_key.get_secret_value()
+        if key:
+            env["COINGECKO_API_KEY"] = key
+        if settings.heron_allow_vendor_url_override and settings.coingecko_base_url:
+            env["HERON_ALLOW_VENDOR_URL_OVERRIDE"] = "true"
+            env["COINGECKO_BASE_URL"] = settings.coingecko_base_url
+    return env
+
+
+def worker_labels(project: str, job_id: UUID) -> dict[str, str]:
+    return {
+        MANAGED_LABEL: "true",
+        JOB_RUN_LABEL: str(job_id),
+        JOB_TYPE_LABEL: JOB_TYPE_INGEST,
+        PROJECT_LABEL: project,
+    }
+
+
+def build_launch_spec(
+    settings: Settings,
+    project: str,
+    networks: Networks,
+    job_id: UUID,
+    source: SourceName,
+    days: int,
+) -> LaunchSpec:
+    create: dict[str, Any] = {
+        "image": settings.worker_image_name,
+        "command": list(WORKER_COMMAND),
+        "name": container_name(project, job_id),
+        "environment": worker_environment(settings, source, job_id, days),
+        "labels": worker_labels(project, job_id),
+        "user": WORKER_USER,
+        "privileged": False,
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges"],
+        "read_only": True,
+        "tmpfs": dict(TMPFS),
+        "mem_limit": MEMORY_LIMIT,
+        "memswap_limit": MEMORY_LIMIT,
+        "nano_cpus": NANO_CPUS,
+        "pids_limit": PIDS_LIMIT,
+        "auto_remove": False,
+        "network": networks.data,
+        "detach": True,
+        "tty": False,  # a TTY would merge stdout and stderr
+        "stdin_open": False,
+    }
+    if settings.dev_workspace_path:
+        create["volumes"] = {settings.dev_workspace_path: {"bind": WORKSPACE_MOUNT, "mode": "ro"}}
+    return LaunchSpec(create=create, connect=(networks.egress,))
+
+
+def _require(condition: bool, what: str) -> None:
+    if not condition:
+        raise LaunchSpecError(what)
+
+
+def validate_launch_spec(
+    spec: LaunchSpec, settings: Settings, project: str, networks: Networks, job_id: UUID
+) -> None:
+    """Check the built spec against the fixed template; raise on any difference.
+
+    The error names the failed rule only, never a value from the spec.
+    """
+    create = spec.create
+    _require(set(create) <= CREATE_KWARGS, "unknown docker argument")
+    _require(set(CREATE_KWARGS - {"volumes"}) <= set(create), "missing docker argument")
+    _require(create["image"] == settings.worker_image_name, "image not allowed")
+    _require(create["command"] == list(WORKER_COMMAND), "command not allowed")
+    _require(create["name"] == container_name(project, job_id), "name not allowed")
+    _require(create["labels"] == worker_labels(project, job_id), "labels not allowed")
+    _require(create["user"] == WORKER_USER, "user not allowed")
+    _require(create["privileged"] is False, "privileged not allowed")
+    _require(create["cap_drop"] == ["ALL"], "capabilities not allowed")
+    _require(create["security_opt"] == ["no-new-privileges"], "security options not allowed")
+    _require(create["read_only"] is True, "writable root filesystem not allowed")
+    _require(create["tmpfs"] == TMPFS, "tmpfs not allowed")
+    _require(create["mem_limit"] == MEMORY_LIMIT, "memory limit not allowed")
+    _require(create["memswap_limit"] == MEMORY_LIMIT, "swap limit not allowed")
+    _require(create["nano_cpus"] == NANO_CPUS, "cpu limit not allowed")
+    _require(create["pids_limit"] == PIDS_LIMIT, "pids limit not allowed")
+    _require(create["auto_remove"] is False, "auto remove not allowed")
+    _require(create["detach"] is True, "attached run not allowed")
+    _require(create["tty"] is False and create["stdin_open"] is False, "tty not allowed")
+    _require(create["network"] == networks.data, "network not allowed")
+    _require(tuple(spec.connect) == (networks.egress,), "networks not allowed")
+    expected_volumes = (
+        {settings.dev_workspace_path: {"bind": WORKSPACE_MOUNT, "mode": "ro"}}
+        if settings.dev_workspace_path
+        else None
+    )
+    _require(create.get("volumes") == expected_volumes, "mounts not allowed")
+    env = create["environment"]
+    _require(isinstance(env, dict), "environment not allowed")
+    allowed_env = WORKER_ENV_BASE
+    if env.get("HERON_SOURCE") == SourceName.COINGECKO.value:
+        allowed_env = allowed_env | {"COINGECKO_API_KEY"}
+        if settings.heron_allow_vendor_url_override:
+            allowed_env = allowed_env | WORKER_ENV_COINGECKO
+    _require(set(env) <= allowed_env, "environment not allowed")
+    _require(WORKER_ENV_BASE - {"HOME", "XDG_CACHE_HOME"} <= set(env), "environment incomplete")
+    _require(env["HERON_JOB_RUN_ID"] == str(job_id), "environment not allowed")
+
+
+# --- Log capture and the result line -----------------------------------------
+
+
+@dataclass
+class LogCapture:
+    """Turns multiplexed frames into numbered, redacted, capped log lines.
+
+    Lines are numbered from 1 in arrival order across both streams. Lines up to
+    ``skip_seq`` are already stored (re-attach) and are not queued again. After
+    ``MAX_LOG_LINES`` one truncation marker is stored and later lines are only
+    counted. The last non-empty stdout line is always kept, unredacted and
+    uncapped by the line limit, because it is the worker's result.
+    """
+
+    redactor: Redactor
+    skip_seq: int = 0
+    max_lines: int = MAX_LOG_LINES
+    seq: int = 0
+    last_stdout: str | None = None
+    pending: list[dict[str, Any]] = field(default_factory=list)
+    _buffers: dict[int, bytearray] = field(default_factory=dict)
+
+    def feed(self, stream: int, data: bytes) -> None:
+        stream = STDOUT if stream == STDOUT else STDERR
+        buffer = self._buffers.setdefault(stream, bytearray())
+        buffer.extend(data)
+        while (end := buffer.find(b"\n")) >= 0:
+            line = bytes(buffer[:end])
+            del buffer[: end + 1]
+            self._line(stream, line)
+        if len(buffer) > MAX_PARTIAL_LINE_BYTES:
+            line = bytes(buffer)
+            buffer.clear()
+            self._line(stream, line)
+
+    def close(self) -> None:
+        for stream, buffer in self._buffers.items():
+            if buffer:
+                line = bytes(buffer)
+                buffer.clear()
+                self._line(stream, line)
+
+    def _line(self, stream: int, raw: bytes) -> None:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r")
+        if stream == STDOUT and line.strip():
+            self.last_stdout = line
+        self.seq += 1
+        if self.seq <= self.skip_seq:
+            return
+        name = "stdout" if stream == STDOUT else "stderr"
+        if self.seq <= self.max_lines:
+            self.pending.append(
+                {"seq": self.seq, "stream": name, "line": self.redactor.clean(line)}
+            )
+        elif self.seq == self.max_lines + 1:
+            self.pending.append({"seq": self.seq, "stream": "stderr", "line": LOG_TRUNCATED_LINE})
+
+    def take(self) -> list[dict[str, Any]]:
+        lines, self.pending = self.pending, []
+        return lines
+
+
+_ASSET_STATUSES: Final = frozenset({"loaded", "fetched", "failed", "not_run"})
+_CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(name)  # NaN and Infinity are not valid JSON
+
+
+def _text(value: Any, redactor: Redactor) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError
+    # Lone surrogates cannot be stored in jsonb.
+    value = value.encode("utf-8", errors="replace").decode("utf-8")
+    return redactor.clean(value)[:MAX_RESULT_TEXT]
+
+
+def _count(value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise TypeError
+    return value
+
+
+def _code(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _CODE.fullmatch(value):
+        raise TypeError
+    return value
+
+
+def parse_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str, Any] | None:
+    """The worker's result as a fixed-shape dict, or None if the line is invalid.
+
+    Only known keys are kept, so the stored metadata can never carry anything
+    the worker contract does not define.
+    """
+    if not line or len(line) > MAX_RESULT_CHARS:
+        return None
+    try:
+        body = json.loads(line, parse_constant=_reject_constant)
+        if not isinstance(body, dict) or body.get("heron_result") != 1:
+            return None
+        if body.get("status") not in {"success", "failed"}:
+            return None
+        if body.get("job_run_id") != str(job_id):
+            return None
+        window = body.get("window")
+        if window is not None:
+            if not isinstance(window, dict):
+                return None
+            window = {
+                "days": _count(window.get("days")),
+                "start": _text(window.get("start"), redactor),
+                "end_exclusive": _text(window.get("end_exclusive"), redactor),
+            }
+        assets = body.get("assets")
+        if not isinstance(assets, list) or len(assets) > MAX_RESULT_ASSETS:
+            return None
+        clean_assets = []
+        for asset in assets:
+            if not isinstance(asset, dict) or asset.get("status") not in _ASSET_STATUSES:
+                return None
+            clean_assets.append(
+                {
+                    "symbol": _text(asset.get("symbol"), redactor),
+                    "external_id": _text(asset.get("external_id"), redactor),
+                    "status": asset["status"],
+                    "points": _count(asset.get("points", 0)),
+                    "nul_stripped": _count(asset.get("nul_stripped", 0)),
+                    "error": _code(asset.get("error")),
+                }
+            )
+        return {
+            "status": body["status"],
+            "source": _text(body.get("source"), redactor),
+            "window": window,
+            "rows_written": _count(body.get("rows_written")),
+            "error": _code(body.get("error")),
+            "assets": clean_assets,
+        }
+    except TypeError, ValueError:
+        return None
+
+
+def decide(exit_code: int | None, result: dict | None, timed_out: bool) -> tuple[str, str | None]:
+    """Final (status, failure_reason). SUCCESS only on exit 0 with a success result."""
+    if timed_out:
+        return FAILED, TIMEOUT
+    if result is None:
+        return FAILED, INVALID_RESULT
+    if exit_code == 0 and result["status"] == "success":
+        return SUCCESS, None
+    if exit_code == 0:  # exit 0 with a failed result breaks the contract
+        return FAILED, INVALID_RESULT
+    return FAILED, WORKER_FAILED
+
+
+# --- Job records ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ActiveJob:
+    id: UUID
+    status: str
+    started_at: datetime | None
+    max_seq: int
+
+
+class JobStore:
+    """``audit.job_runs`` and ``audit.job_logs`` access, as ``app_writer``."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._engine = engine
+
+    async def create(
+        self, source: SourceName, trigger_type: str, triggered_by: UUID | None, days: int
+    ) -> UUID:
+        try:
+            async with self._engine.begin() as conn:
+                mappings = await conn.scalar(
+                    text(
+                        "SELECT count(*) FROM config.asset_source_mappings m "
+                        "JOIN config.tracked_assets a ON a.id = m.asset_id "
+                        "WHERE m.source_name = :source AND m.is_active AND a.is_active"
+                    ),
+                    {"source": source.value},
+                )
+                if not mappings:
+                    raise NoActiveMappings
+                return await conn.scalar(
+                    text(
+                        "INSERT INTO audit.job_runs "
+                        "(job_type, source_name, status, trigger_type, triggered_by, args) "
+                        "VALUES ('ingest', :source, 'PENDING', :trigger, :user, "
+                        "CAST(:args AS jsonb)) RETURNING id"
+                    ),
+                    {
+                        "source": source.value,
+                        "trigger": trigger_type,
+                        "user": triggered_by,
+                        "args": json.dumps({"days": days}),
+                    },
+                )
+        except IntegrityError as exc:
+            if ONE_ACTIVE_INDEX in str(exc.orig):
+                raise JobAlreadyActive from None
+            raise
+
+    async def mark_running(self, job_id: UUID, started_at: datetime, name: str) -> None:
+        async with self._engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE audit.job_runs SET status = 'RUNNING', "
+                    "started_at = coalesce(started_at, :now), "
+                    "container_name = coalesce(container_name, :name) "
+                    "WHERE id = :id AND status = 'PENDING'"
+                ),
+                {"now": started_at, "name": name, "id": job_id},
+            )
+
+    async def append_logs(self, job_id: UUID, lines: list[dict[str, Any]]) -> None:
+        async with self._engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO audit.job_logs (job_run_id, seq, stream, line) "
+                    "VALUES (:job, :seq, :stream, :line) "
+                    "ON CONFLICT (job_run_id, seq) DO NOTHING"
+                ),
+                [{"job": job_id, **line} for line in lines],
+            )
+
+    async def finalize(
+        self,
+        job_id: UUID,
+        status: str,
+        reason: str | None,
+        exit_code: int | None,
+        metadata: dict[str, Any],
+    ) -> None:
+        async with self._engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE audit.job_runs SET status = :status, failure_reason = :reason, "
+                    "exit_code = :exit_code, metadata = metadata || CAST(:metadata AS jsonb), "
+                    "finished_at = now() "
+                    "WHERE id = :id AND status IN ('PENDING', 'RUNNING')"
+                ),
+                {
+                    "status": status,
+                    "reason": reason,
+                    "exit_code": exit_code,
+                    "metadata": json.dumps(metadata),
+                    "id": job_id,
+                },
+            )
+
+    async def active(self) -> list[ActiveJob]:
+        async with self._engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    text(
+                        "SELECT j.id, j.status, j.started_at, "
+                        "coalesce((SELECT max(seq) FROM audit.job_logs l "
+                        "WHERE l.job_run_id = j.id), 0) "
+                        "FROM audit.job_runs j WHERE j.status IN ('PENDING', 'RUNNING')"
+                    )
+                )
+            ).all()
+        return [ActiveJob(*row) for row in rows]
+
+
+# --- The orchestrator --------------------------------------------------------
+
+
+_END: Final = object()
+
+
+@dataclass
+class _Monitor:
+    job_id: UUID
+    container_id: str
+    skip_seq: int
+    deadline: datetime | None  # None: the container has already exited
+    timed_out: bool = False
+    kill_started: bool = False
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        settings: Settings,
+        store: JobStore,
+        is_leader: Callable[[], bool],
+        gateway_factory: Callable[[], DockerGateway] = DockerGateway,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._settings = settings
+        self._store = store
+        self._is_leader = is_leader
+        self._gateway_factory = gateway_factory
+        self._clock = clock
+        self._gateway: DockerGateway | None = None
+        self._project: str | None = None
+        self._networks: Networks | None = None
+        self._monitors: dict[UUID, asyncio.Task] = {}
+        self._launching: set[UUID] = set()
+        self._reconcile_needed = True
+        self._maintenance: asyncio.Task | None = None
+        self._reconcile_lock = asyncio.Lock()
+        self.redactor = Redactor(_secret_values(settings))
+
+    # -- readiness ---------------------------------------------------------
+
+    @property
+    def ready(self) -> bool:
+        return self._gateway is not None and self._networks is not None
+
+    @property
+    def available(self) -> bool:
+        return self._is_leader() and self.ready
+
+    def request_reconcile(self) -> None:
+        self._reconcile_needed = True
+
+    async def _call(self, func: Callable, *args: Any) -> Any:
+        return await asyncio.to_thread(func, *args)
+
+    async def prepare(self) -> bool:
+        """Connect to Docker, find the project and its networks; create egress."""
+        try:
+            gateway = self._gateway or await self._call(self._gateway_factory)
+            self._gateway = gateway
+            project = self._project or await self._call(gateway.own_compose_project)
+            self._project = project
+            data = await self._call(gateway.find_network, project, "data")
+            if data is None or not (data.internal and data.gateway_isolated):
+                logger.error("orchestrator: the data network is missing or not internal/isolated")
+                self._networks = None
+                return False
+            egress = await self._call(gateway.find_network, project, "egress")
+            if egress is None:
+                egress = await self._call(gateway.create_network, project, "egress")
+                logger.info("orchestrator: created the egress network")
+            self._networks = Networks(data=data.name, egress=egress.name)
+        except Exception as exc:
+            logger.warning("orchestrator: Docker not ready (%s)", type(exc).__name__)
+            self._networks = None
+            return False
+        logger.info("orchestrator: ready (project %s)", self._project)
+        return True
+
+    async def ping(self) -> bool:
+        if self._gateway is None:
+            return False
+        try:
+            async with asyncio.timeout(DOCKER_PING_TIMEOUT_SECONDS):
+                return bool(await self._call(self._gateway.ping))
+        except Exception as exc:
+            logger.warning("orchestrator: Docker ping failed (%s)", type(exc).__name__)
+            return False
+
+    async def tick(self) -> None:
+        """One maintenance step: get ready, then reconcile when needed."""
+        if not self._is_leader():
+            return
+        if not self.ready and not await self.prepare():
+            return
+        if self._reconcile_needed and await self.reconcile():
+            self._reconcile_needed = False
+
+    async def _maintain(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception as exc:
+                logger.error("orchestrator: maintenance failed (%s)", type(exc).__name__)
+            await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
+
+    def start(self) -> None:
+        self._maintenance = asyncio.create_task(self._maintain(), name="heron-orchestrator")
+
+    async def stop(self) -> None:
+        """Stop following containers. Running workers keep running; the next
+        backend start re-attaches them (reconciliation)."""
+        tasks = [t for t in (self._maintenance, *self._monitors.values()) if t is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if self._gateway is not None:
+            with contextlib.suppress(Exception):
+                self._gateway.close()
+
+    # -- submit and launch -------------------------------------------------
+
+    async def submit(
+        self,
+        source: SourceName,
+        trigger_type: str,
+        triggered_by: UUID | None,
+        days: int | None = None,
+    ) -> UUID:
+        """Create a PENDING job and launch its worker; returns the job id.
+
+        Raises OrchestratorUnavailable (503), NoActiveMappings or
+        JobAlreadyActive (409). A launch failure is recorded on the job
+        (``launch_failed``), not raised.
+        """
+        if not self.available or not await self.ping():
+            raise OrchestratorUnavailable
+        days = days or self._settings.ingest_lookback_days
+        job_id = await self._store.create(source, trigger_type, triggered_by, days)
+        self._launching.add(job_id)
+        try:
+            await self._launch(job_id, source, days)
+        except asyncio.CancelledError:
+            # Cancelled mid-launch (request cancelled, shutdown): the next
+            # reconciliation settles the job from what Docker shows.
+            self.request_reconcile()
+            raise
+        finally:
+            self._launching.discard(job_id)
+        return job_id
+
+    async def _launch(self, job_id: UUID, source: SourceName, days: int) -> None:
+        gateway, project, networks = self._gateway, self._project, self._networks
+        container_id: str | None = None
+        try:
+            if gateway is None or project is None or networks is None:
+                raise OrchestratorUnavailable
+            spec = build_launch_spec(self._settings, project, networks, job_id, source, days)
+            validate_launch_spec(spec, self._settings, project, networks, job_id)
+            container_id = await self._call(gateway.create_container, spec.create)
+            for network in spec.connect:
+                await self._call(gateway.connect_network, network, container_id)
+            await self._call(gateway.start, container_id)
+        except Exception as exc:
+            logger.error("job %s: launch failed (%s)", job_id, type(exc).__name__)
+            if container_id is not None and gateway is not None:
+                await self._remove(container_id)
+            if not await self._finalize(job_id, FAILED, LAUNCH_FAILED, None, None):
+                self.request_reconcile()
+            return
+        started_at = self._clock()
+        try:
+            await self._store.mark_running(job_id, started_at, spec.create["name"])
+        except Exception as exc:
+            # The monitor still finalizes the job from PENDING.
+            logger.error("job %s: could not mark RUNNING (%s)", job_id, type(exc).__name__)
+        logger.info("job %s: started %s", job_id, spec.create["name"])
+        deadline = started_at + timedelta(seconds=self._settings.job_timeout_seconds)
+        self._watch(_Monitor(job_id, container_id, 0, deadline))
+
+    # -- monitoring --------------------------------------------------------
+
+    def _watch(self, monitor: _Monitor) -> None:
+        task = asyncio.create_task(self._monitor(monitor), name=f"heron-job-{monitor.job_id}")
+        self._monitors[monitor.job_id] = task
+        task.add_done_callback(lambda _: self._monitors.pop(monitor.job_id, None))
+
+    async def _kill_at_deadline(self, monitor: _Monitor) -> None:
+        assert monitor.deadline is not None  # noqa: S101 - set for running containers
+        delay = (monitor.deadline - self._clock()).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        monitor.kill_started = True
+        while True:
+            try:
+                monitor.timed_out = bool(await self._call(self._gateway.kill, monitor.container_id))
+                if monitor.timed_out:
+                    logger.warning("job %s: timed out, worker killed", monitor.job_id)
+                return
+            except Exception as exc:
+                logger.warning("job %s: kill failed (%s)", monitor.job_id, type(exc).__name__)
+                await asyncio.sleep(KILL_RETRY_SECONDS)
+
+    def _start_pump(self, container_id: str, queue: asyncio.Queue) -> None:
+        """Read frames in a daemon thread: a blocked read never holds up shutdown."""
+        loop = asyncio.get_running_loop()
+        gateway = self._gateway
+
+        def pump() -> None:
+            try:
+                for frame in gateway.log_frames(container_id):
+                    loop.call_soon_threadsafe(queue.put_nowait, frame)
+                loop.call_soon_threadsafe(queue.put_nowait, _END)
+            except BaseException as exc:
+                with contextlib.suppress(RuntimeError):  # loop closed at shutdown
+                    loop.call_soon_threadsafe(queue.put_nowait, exc)
+
+        threading.Thread(target=pump, name=f"heron-logs-{container_id[:12]}", daemon=True).start()
+
+    async def _follow(self, monitor: _Monitor, capture: LogCapture) -> None:
+        queue: asyncio.Queue = asyncio.Queue()
+        self._start_pump(monitor.container_id, queue)
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), LOG_FLUSH_SECONDS)
+            except TimeoutError:
+                await self._flush(monitor.job_id, capture)
+                continue
+            if item is _END:
+                break
+            if isinstance(item, BaseException):
+                await self._flush(monitor.job_id, capture)
+                raise DockerStreamError from item
+            capture.feed(*item)
+            if len(capture.pending) >= LOG_BATCH_LINES:
+                await self._flush(monitor.job_id, capture)
+        # An unfinished last line stays buffered: the caller stores it with
+        # close() only once the worker has stopped.
+        await self._flush(monitor.job_id, capture)
+
+    async def _flush(self, job_id: UUID, capture: LogCapture) -> None:
+        lines = capture.take()
+        if not lines:
+            return
+        try:
+            await self._store.append_logs(job_id, lines)
+        except Exception as exc:
+            logger.error(
+                "job %s: could not store %d log lines (%s)", job_id, len(lines), type(exc).__name__
+            )
+
+    async def _monitor(self, monitor: _Monitor) -> None:
+        capture = LogCapture(self.redactor, skip_seq=monitor.skip_seq)
+        killer = (
+            asyncio.create_task(self._kill_at_deadline(monitor))
+            if monitor.deadline is not None
+            else None
+        )
+        try:
+            while True:
+                await self._follow(monitor, capture)
+                info = await self._call(self._gateway.inspect, monitor.container_id)
+                if info is None or not info.running:
+                    capture.close()
+                    await self._flush(monitor.job_id, capture)
+                    break
+                # The stream ended while the worker still runs (docker-proxy
+                # cuts idle connections after 10 minutes): follow again. Docker
+                # replays the whole log (json-file driver, no rotation), so
+                # skip the complete lines already seen; a half-read line is
+                # read again whole.
+                capture = LogCapture(self.redactor, skip_seq=capture.seq)
+                await asyncio.sleep(REFOLLOW_DELAY_SECONDS)
+            exit_code = await self._call(self._gateway.wait, monitor.container_id)
+        except asyncio.CancelledError:
+            if killer is not None:
+                killer.cancel()
+            raise  # backend shutdown: the worker keeps running; reconcile re-attaches
+        except Exception as exc:
+            if killer is not None:
+                killer.cancel()
+            # A Docker error never fails the job: leave it and the container
+            # for reconciliation.
+            logger.error(
+                "job %s: lost the container stream (%s)", monitor.job_id, type(exc).__name__
+            )
+            self.request_reconcile()
+            return
+        if killer is not None:
+            if monitor.kill_started and not killer.done():
+                # The kill is in flight: let it report whether it stopped the worker.
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(killer), KILL_RETRY_SECONDS)
+            killer.cancel()
+        result = parse_result(capture.last_stdout, monitor.job_id, self.redactor)
+        status, reason = decide(exit_code, result, monitor.timed_out)
+        if await self._finalize(monitor.job_id, status, reason, exit_code, result):
+            await self._remove(monitor.container_id)
+        else:
+            # Keep the exited container: the next reconciliation finalizes the
+            # job from it with its real outcome.
+            self.request_reconcile()
+
+    async def _remove(self, container_id: str) -> None:
+        try:
+            await self._call(self._gateway.remove, container_id)
+        except Exception as exc:
+            # Reconciliation removes labeled containers with no active job.
+            logger.warning("could not remove a worker container (%s)", type(exc).__name__)
+            self.request_reconcile()
+
+    async def _finalize(
+        self,
+        job_id: UUID,
+        status: str,
+        reason: str | None,
+        exit_code: int | None,
+        result: dict | None,
+    ) -> bool:
+        """Store the final status; False when the database write failed."""
+        metadata = {"result": result} if result is not None else {}
+        try:
+            await self._store.finalize(job_id, status, reason, exit_code, metadata)
+        except Exception as exc:
+            logger.error("job %s: could not finalize (%s)", job_id, type(exc).__name__)
+            return False
+        logger.info("job %s: %s%s", job_id, status, f" ({reason})" if reason else "")
+        return True
+
+    # -- reconciliation ----------------------------------------------------
+
+    async def reconcile(self) -> bool:
+        """Settle PENDING and RUNNING jobs left by an earlier backend process.
+
+        Returns False when Docker or the database did not answer; nothing is
+        failed then, and the caller retries. Passes never overlap.
+        """
+        async with self._reconcile_lock:
+            return await self._reconcile()
+
+    async def _reconcile(self) -> bool:
+        gateway, project = self._gateway, self._project
+        if gateway is None or project is None:
+            return False
+        try:
+            jobs = await self._store.active()
+            containers: list[ContainerInfo] = await self._call(gateway.list_managed, project)
+        except Exception as exc:
+            logger.warning("orchestrator: reconciliation deferred (%s)", type(exc).__name__)
+            return False
+        by_job = {c.job_run_id: c for c in containers}
+        active = {str(job.id) for job in jobs}
+        for job in jobs:
+            job_id, started_at, max_seq = job.id, job.started_at, job.max_seq
+            if job_id in self._monitors or job_id in self._launching:
+                continue
+            container = by_job.get(str(job_id))
+            if container is None or container.status == "created":
+                if container is not None:
+                    await self._remove(container.id)
+                logger.warning("job %s: container lost", job_id)
+                if not await self._finalize(job_id, FAILED, CONTAINER_LOST, None, None):
+                    return False
+                continue
+            if container.running:
+                started = started_at or self._clock()
+                await self._mark_running(job_id, started, container.name)
+                deadline = started + timedelta(seconds=self._settings.job_timeout_seconds)
+                logger.info("job %s: re-attached", job_id)
+                self._watch(_Monitor(job_id, container.id, max_seq or 0, deadline))
+            else:
+                logger.info("job %s: finalizing an exited worker", job_id)
+                self._watch(_Monitor(job_id, container.id, max_seq or 0, None))
+        for container in containers:
+            if container.job_run_id not in active and not self._is_tracked(container.job_run_id):
+                logger.info("orchestrator: removing an orphan worker container")
+                await self._remove(container.id)
+        return True
+
+    def _is_tracked(self, job_run_id: str | None) -> bool:
+        return any(str(job_id) == job_run_id for job_id in (*self._monitors, *self._launching))
+
+    async def _mark_running(self, job_id: UUID, started_at: datetime, name: str) -> None:
+        try:
+            await self._store.mark_running(job_id, started_at, name)
+        except Exception as exc:
+            logger.error("job %s: could not mark RUNNING (%s)", job_id, type(exc).__name__)
+
+
+def _secret_values(settings: Settings) -> list[str]:
+    secrets = [
+        settings.app_writer_password,
+        settings.mcp_reader_password,
+        settings.ingest_writer_password,
+        settings.jwt_secret_key,
+        settings.coingecko_api_key,
+        settings.seed_superadmin_password,
+        settings.seed_data_engineer_password,
+        settings.seed_data_analyst_password,
+    ]
+    return [secret.get_secret_value() for secret in secrets]

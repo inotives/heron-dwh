@@ -1,0 +1,350 @@
+"""Ephemeral worker entrypoint: ``python -m src.worker ingest`` (spec 6, D17).
+
+The orchestrator starts this in a worker container with an explicit
+environment and nothing else:
+
+- ``DB_HOST``, ``DB_PORT``, ``DB_NAME``, ``INGEST_WRITER_PASSWORD``: the worker
+  connects only as ``ingest_writer`` (``SELECT`` on ``config``, ``INSERT`` and
+  ``SELECT`` on ``raw``).
+- ``HERON_JOB_RUN_ID`` (the raw ``batch_id``), ``HERON_SOURCE``,
+  ``HERON_LOOKBACK_DAYS``.
+- ``COINGECKO_API_KEY`` for ``coingecko`` only; the test-only
+  ``COINGECKO_BASE_URL`` with ``HERON_ALLOW_VENDOR_URL_OVERRIDE=true``.
+
+A run is all-or-nothing (IP-0003): the worker fetches and validates every
+active asset first, stops at the first failure, and inserts all rows in one
+transaction only when every asset succeeded. A source with no active mappings
+ends ``success`` with 0 rows.
+
+Output contract: logs go to stderr, and only from the project's own loggers.
+The last stdout line is the result, one JSON object with ``"heron_result": 1``;
+Python-level prints to stdout during the run are discarded (native code
+writing to fd 1 is not; none does today). Exit code 0
+means success, 1 failure.
+Nothing the worker prints holds a credential, a URL with a key, a DSN, or
+vendor or driver error text: only fixed codes and exception type names.
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Final, TextIO
+from uuid import UUID
+
+from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL, text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from src.core.config import INGEST_WRITER_ROLE, PLACEHOLDER_SECRET
+from src.sources import SourceName
+from src.sources.base import AssetTarget, BaseSource, FetchWindow, RawRecord, SourceError
+from src.sources.registry import SourceOptions, SourceRegistry
+
+logger = logging.getLogger("heron.worker")
+
+RESULT_MARKER: Final = "heron_result"
+INVALID_CONFIG: Final = "invalid_config"
+DATABASE_ERROR: Final = "database_error"
+LOAD_FAILED: Final = "load_failed"
+UNEXPECTED_ERROR: Final = "unexpected_error"
+CONNECT_TIMEOUT_SECONDS: Final = 10.0
+STATEMENT_TIMEOUT_MS: Final = "60000"
+
+ACTIVE_TARGETS_SQL: Final = """
+    SELECT a.id AS asset_id, a.symbol, m.external_id, a.base_currency
+    FROM config.asset_source_mappings m
+    JOIN config.tracked_assets a ON a.id = m.asset_id
+    WHERE m.source_name = :source AND m.is_active AND a.is_active
+    ORDER BY a.symbol
+"""
+
+
+class WorkerSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        case_sensitive=False, extra="ignore", hide_input_in_errors=True
+    )
+
+    db_host: str = Field(min_length=1)
+    db_port: int = Field(ge=1, le=65535)
+    db_name: str = Field(min_length=1)
+    ingest_writer_password: SecretStr
+    heron_job_run_id: UUID
+    heron_source: SourceName
+    heron_lookback_days: int = Field(ge=1, le=365)
+    coingecko_api_key: SecretStr = SecretStr("")
+    heron_allow_vendor_url_override: bool = False
+    coingecko_base_url: str = ""
+
+    @field_validator("ingest_writer_password")
+    @classmethod
+    def _password_set(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value().strip()
+        if not raw or raw == PLACEHOLDER_SECRET:
+            raise ValueError("is empty or the change-me placeholder")
+        return value
+
+    def source_options(self) -> SourceOptions:
+        if self.heron_source is not SourceName.COINGECKO:
+            return SourceOptions()
+        base_url = self.coingecko_base_url.strip() if self.heron_allow_vendor_url_override else ""
+        return SourceOptions(
+            coingecko_api_key=self.coingecko_api_key.get_secret_value().strip(),
+            coingecko_base_url=base_url,
+        )
+
+
+@dataclass
+class AssetOutcome:
+    symbol: str
+    external_id: str
+    status: str  # loaded | fetched | failed | not_run
+    points: int = 0
+    nul_stripped: int = 0
+    error: str | None = None
+
+
+@dataclass
+class IngestionResult:
+    source: str | None
+    job_run_id: str | None
+    window: dict[str, Any] | None
+    status: str = "failed"
+    rows_written: int = 0
+    error: str | None = None
+    assets: list[AssetOutcome] = field(default_factory=list)
+
+    def to_json(self) -> str:
+        body = {
+            RESULT_MARKER: 1,
+            "status": self.status,
+            "source": self.source,
+            "job_run_id": self.job_run_id,
+            "window": self.window,
+            "rows_written": self.rows_written,
+            "error": self.error,
+            "assets": [outcome.__dict__ for outcome in self.assets],
+        }
+        return json.dumps(body, separators=(",", ":"), allow_nan=False)
+
+
+class Repository:
+    """The worker's database access, as ``ingest_writer``."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self.engine = engine
+
+    async def active_targets(self, source: SourceName) -> list[AssetTarget]:
+        async with self.engine.connect() as conn:
+            rows = await conn.execute(text(ACTIVE_TARGETS_SQL), {"source": source.value})
+            return [AssetTarget(**row._asdict()) for row in rows]
+
+    async def load(self, source: BaseSource, batch_id: UUID, records: Sequence[RawRecord]) -> int:
+        async with self.engine.begin() as conn:
+            return await source.load_raw(conn, batch_id, records)
+
+
+def _engine(settings: WorkerSettings) -> AsyncEngine:
+    url = URL.create(
+        "postgresql+asyncpg",
+        username=INGEST_WRITER_ROLE,
+        password=settings.ingest_writer_password.get_secret_value(),
+        host=settings.db_host,
+        port=settings.db_port,
+        database=settings.db_name,
+    )
+    return create_async_engine(
+        url,
+        hide_parameters=True,
+        pool_size=1,
+        max_overflow=0,
+        connect_args={
+            "timeout": CONNECT_TIMEOUT_SECONDS,
+            "server_settings": {
+                "application_name": "heron-worker-ingest",
+                "statement_timeout": STATEMENT_TIMEOUT_MS,
+            },
+        },
+    )
+
+
+async def run_ingest(
+    settings: WorkerSettings,
+    repository: Repository,
+    source: BaseSource,
+    now: datetime | None = None,
+) -> IngestionResult:
+    """Fetch, validate and load every active asset of one source, all or nothing."""
+    window = FetchWindow.trailing(settings.heron_lookback_days, now)
+    result = IngestionResult(
+        source=settings.heron_source.value,
+        job_run_id=str(settings.heron_job_run_id),
+        window=window.describe(),
+    )
+    try:
+        targets = await repository.active_targets(settings.heron_source)
+    except Exception as exc:
+        logger.error("reading active mappings failed (%s)", type(exc).__name__)
+        result.error = DATABASE_ERROR
+        return result
+    result.assets = [AssetOutcome(t.symbol, t.external_id, "not_run") for t in targets]
+    logger.info(
+        "ingest %s: %d active asset(s), %d day(s) from %s",
+        settings.heron_source.value,
+        len(targets),
+        window.days,
+        window.start.isoformat(),
+    )
+    records: list[RawRecord] = []
+    for target, outcome in zip(targets, result.assets, strict=True):
+        try:
+            record = source.validate(source.fetch(target, window))
+        except SourceError as exc:
+            outcome.status, outcome.error = "failed", exc.code
+            result.error = exc.code
+            logger.error("asset %s failed: %s; nothing is loaded", target.symbol, exc.code)
+            return result
+        outcome.status, outcome.points = "fetched", record.points
+        outcome.nul_stripped = record.nul_stripped
+        if record.nul_stripped:
+            logger.warning(
+                "asset %s: removed %d NUL character(s)", target.symbol, record.nul_stripped
+            )
+        logger.info("asset %s: %d daily point(s)", target.symbol, record.points)
+        records.append(record)
+    try:
+        result.rows_written = await repository.load(source, settings.heron_job_run_id, records)
+    except Exception as exc:
+        logger.error("loading raw rows failed (%s); nothing is loaded", type(exc).__name__)
+        result.error = LOAD_FAILED
+        return result
+    for outcome in result.assets:
+        outcome.status = "loaded"
+    result.status = "success"
+    logger.info(
+        "ingest %s: %d raw row(s) written", settings.heron_source.value, result.rows_written
+    )
+    return result
+
+
+# Only the project's own loggers reach the worker's output. Third-party
+# libraries (yfinance, curl_cffi, httpx, asyncpg, SQLAlchemy and others) can
+# log vendor or driver text, request URLs or tracebacks at WARNING and above,
+# and worker output is stored in audit.job_logs (AGENTS.md).
+OWN_LOGGER_PREFIXES: Final = ("heron.", "src.")
+QUIET_LOGGERS: Final = (
+    "httpx",
+    "httpcore",
+    "asyncpg",
+    "sqlalchemy",
+    "yfinance",
+    "curl_cffi",
+    "urllib3",
+    "peewee",
+    "asyncio",
+    "py.warnings",
+)
+
+
+class OwnLogsOnly(logging.Filter):
+    """Pass records from the project's own loggers only."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.name.startswith(OWN_LOGGER_PREFIXES)
+
+
+def _configure_logging(stream: TextIO | None = None) -> logging.Handler:
+    handler = logging.StreamHandler(stream or sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.addFilter(OwnLogsOnly())
+    handler.set_name("heron-worker")
+    root = logging.getLogger()
+    for existing in list(root.handlers):
+        if existing.get_name() == "heron-worker":
+            root.removeHandler(existing)
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    logging.captureWarnings(True)  # library warnings become py.warnings records
+    for name in QUIET_LOGGERS:  # defense in depth behind the filter
+        logging.getLogger(name).setLevel(logging.CRITICAL)
+    return handler
+
+
+def _prepare_yfinance_cache() -> None:
+    """Keep yfinance's caches in the writable tmpfs of a read-only worker."""
+    cache_dir = os.path.join(os.environ.get("XDG_CACHE_HOME") or "/tmp", "py-yfinance")  # noqa: S108
+    try:
+        import yfinance
+
+        yfinance.cache.set_cache_location(cache_dir)
+        yfinance.set_tz_cache_location(cache_dir)
+    except Exception as exc:
+        logger.warning("could not set the yfinance cache location (%s)", type(exc).__name__)
+
+
+async def _main_ingest(
+    settings: WorkerSettings, source_factory: Callable[[SourceName, SourceOptions], BaseSource]
+) -> IngestionResult:
+    if settings.heron_source is SourceName.YAHOO_FINANCE:
+        _prepare_yfinance_cache()
+    source = source_factory(settings.heron_source, settings.source_options())
+    engine = _engine(settings)
+    try:
+        return await run_ingest(settings, Repository(engine), source)
+    finally:
+        source.close()
+        await engine.dispose()
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    out: TextIO | None = None,
+    source_factory: Callable[[SourceName, SourceOptions], BaseSource] = SourceRegistry.create,
+) -> int:
+    out = out or sys.stdout
+    args = list(sys.argv[1:] if argv is None else argv)
+    _configure_logging()
+    if args != ["ingest"]:
+        logger.error("usage: python -m src.worker ingest")
+        print(IngestionResult(None, None, None, error=INVALID_CONFIG).to_json(), file=out)
+        return 1
+    try:
+        settings = WorkerSettings()  # type: ignore[call-arg]
+    except ValidationError as exc:
+        names = sorted({str(err["loc"][0]).upper() for err in exc.errors() if err.get("loc")})
+        logger.error("invalid worker configuration: %s", ", ".join(names))
+        print(IngestionResult(None, None, None, error=INVALID_CONFIG).to_json(), file=out)
+        return 1
+    if settings.coingecko_base_url and not settings.heron_allow_vendor_url_override:
+        logger.error("COINGECKO_BASE_URL is set but HERON_ALLOW_VENDOR_URL_OVERRIDE is not true")
+        result = IngestionResult(
+            settings.heron_source.value, str(settings.heron_job_run_id), None, error=INVALID_CONFIG
+        )
+        print(result.to_json(), file=out)
+        return 1
+    try:
+        # Only the result line may reach stdout: Python-level prints during
+        # the run are discarded (native writes to fd 1 are not; none do today).
+        with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
+            result = asyncio.run(_main_ingest(settings, source_factory))
+    except Exception as exc:
+        logger.error("worker failed (%s)", type(exc).__name__)
+        result = IngestionResult(
+            settings.heron_source.value,
+            str(settings.heron_job_run_id),
+            None,
+            error=UNEXPECTED_ERROR,
+        )
+    out.flush()
+    print(result.to_json(), file=out, flush=True)
+    return 0 if result.status == "success" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

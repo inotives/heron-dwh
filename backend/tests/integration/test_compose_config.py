@@ -42,6 +42,7 @@ def test_backend_holds_only_its_own_role_passwords(stack, environments) -> None:
     env = environments["backend"]
     assert sorted(key for key in env if key.endswith("_PASSWORD")) == [
         "APP_WRITER_PASSWORD",
+        "INGEST_WRITER_PASSWORD",
         "MCP_READER_PASSWORD",
         "SEED_DATA_ANALYST_PASSWORD",
         "SEED_DATA_ENGINEER_PASSWORD",
@@ -78,7 +79,8 @@ def test_migrate_holds_no_other_role_password(stack, environments) -> None:
 
 
 @pytest.mark.parametrize(
-    "service", ["docker-proxy", "frontend", "dbt-probe", "ingest-probe", "edge-probe"]
+    "service",
+    ["docker-proxy", "frontend", "dbt-probe", "ingest-probe", "edge-probe", "stub-vendor"],
 )
 def test_service_holds_no_database_password(stack, environments, service: str) -> None:
     env = environments[service]
@@ -106,3 +108,31 @@ def test_only_backend_holds_the_jwt_signing_key(stack, environments) -> None:
     assert holders == ["backend"]
     key_matches = environments["backend"]["JWT_SECRET_KEY"] == stack.jwt_secret_key
     assert key_matches
+
+
+def test_only_backend_holds_the_vendor_key(stack, environments) -> None:
+    """The backend passes COINGECKO_API_KEY to coingecko workers only (IP-0003)."""
+    holders = sorted(
+        name
+        for name, env in environments.items()
+        if "COINGECKO_API_KEY" in env or _names_holding(env, {stack.coingecko_api_key})
+    )
+    assert holders == ["backend"]
+    assert environments["backend"]["COINGECKO_API_KEY"] == stack.coingecko_api_key
+
+
+def test_only_db_and_backend_hold_the_ingest_writer_password(stack, environments) -> None:
+    holders = sorted(
+        name
+        for name, env in environments.items()
+        if _names_holding(env, {stack.passwords["ingest_writer"]})
+    )
+    assert holders == ["backend", "db"]
+
+
+def test_backend_waits_for_a_healthy_docker_proxy(stack) -> None:
+    config = json.loads(stack.compose("config", "--format", "json").stdout)
+    assert config["services"]["backend"]["depends_on"]["docker-proxy"]["condition"] == (
+        "service_healthy"
+    )
+    assert "healthcheck" in config["services"]["docker-proxy"]

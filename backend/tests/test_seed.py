@@ -19,6 +19,7 @@ def _settings(**seed: str) -> Settings:
         db_name="heron",
         app_writer_password="test-secret-not-real-writer",
         mcp_reader_password="test-secret-not-real-reader",
+        ingest_writer_password="test-secret-not-real-ingest",
         jwt_secret_key="test-secret-not-real-jwt-signing-key-0123456789",
         seed_superadmin_email="Admin@Example.com",
         seed_superadmin_password=FAKE_ADMIN,

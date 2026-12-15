@@ -177,6 +177,37 @@ curl -s http://127.0.0.1:8000/mcp \
 
 The response is an `initialize` result; the `mcp-session-id` response header names the session. A session belongs to the user who opened it.
 
+### Ingestion jobs
+
+Ingestion runs in short-lived worker containers. The backend starts them through `docker-proxy` from one fixed, hardened template, and they write vendor data to `raw.*` as `ingest_writer`. Each run fetches every active asset mapping of one source (`coingecko` or `yahoo_finance`) for a trailing window, and is all-or-nothing: if one asset fails, the run writes no rows.
+
+Variables (see `.env.example`):
+
+- `INGEST_WRITER_PASSWORD`: required. The backend only passes it to workers.
+- `COINGECKO_API_KEY`: optional CoinGecko Demo key. Leave it empty to run keyless; requests are then paced more slowly.
+- `INGEST_LOOKBACK_DAYS` (default 30), `JOB_TIMEOUT_SECONDS` (default 900), `JOB_LOG_RETENTION_DAYS` (default 30).
+- `INGEST_SCHEDULE_ENABLED` (default `false`), `INGEST_SCHEDULE_COINGECKO` and `INGEST_SCHEDULE_YAHOO_FINANCE`: daily UTC crons. **The ingestion crons are off by default**, so a dev stack never calls the vendors unless you turn them on. The scheduler still runs the daily job-log prune.
+- `WORKER_IMAGE_NAME` (default `heron-backend:latest`) and `DEV_WORKSPACE_PATH` (dev only: the absolute path to `backend/`, mounted read-only into workers so code edits apply without a rebuild).
+
+Assets and vendor mappings live in `config.*`, seeded with `BTC`, `ETH`, `AAPL` and `SPY`. `data_engineer` and `super_admin` manage them with `GET`/`POST /api/v1/assets`, `PATCH /api/v1/assets/<id>`, `POST /api/v1/assets/<id>/mappings` and `PATCH /api/v1/mappings/<id>`. There is no delete: set `is_active` to `false`.
+
+Trigger a run and read its logs as a `data_engineer` or `super_admin` (a login JWT or a PAT):
+
+```sh
+JOB=$(curl -sf -X POST http://127.0.0.1:8000/api/v1/sources/coingecko/trigger \
+    -H "Authorization: Bearer $PAT" -H 'Content-Type: application/json' \
+    -d '{"days": 7}' | jq -r .id)
+curl -s http://127.0.0.1:8000/api/v1/jobs/$JOB -H "Authorization: Bearer $PAT"
+curl -s "http://127.0.0.1:8000/api/v1/jobs/$JOB/logs?after_seq=0" -H "Authorization: Bearer $PAT"
+curl -s "http://127.0.0.1:8000/api/v1/jobs?source=coingecko&limit=10" -H "Authorization: Bearer $PAT"
+```
+
+The body is optional (`days` 1–365; the default is `INGEST_LOOKBACK_DAYS`). A job goes `PENDING` → `RUNNING` → `SUCCESS` or `FAILED`; a failed job has a `failure_reason` (`worker_failed`, `invalid_result`, `timeout`, `launch_failed` or `orchestrator_restarted_or_container_lost`), and `result` holds per-asset counts and error codes. Log lines are redacted before they are stored. Page through them with `next_after_seq`.
+
+A trigger gets `409` when the source already has an active job or has no active mapping, and `503` while Docker is unavailable. `GET /api/v1/health/details` shows a `docker` entry. After a backend restart, running workers are picked up again and finished ones get their real outcome. Worker containers are removed when their job ends: `docker ps -a --filter label=heron.managed=true` should be empty when no job runs.
+
+Yahoo Finance is best-effort (D13): it uses `yfinance`, which has no official API and can break or be throttled.
+
 ### dbt
 
 ```sh

@@ -4,6 +4,8 @@ from src.core.config import Settings, SettingsError, load_settings
 
 FAKE_WRITER = "test-secret-not-real-writer"
 FAKE_READER = "test-secret-not-real-reader"
+FAKE_INGEST = "test-secret-not-real-ingest"
+FAKE_COINGECKO = "test-secret-not-real-coingecko-key"
 FAKE_JWT_KEY = "test-secret-not-real-jwt-signing-key-0123456789"
 FAKE_SEED_ADMIN = "test-secret-not-real-seed-admin"
 FAKE_SEED_ENGINEER = "test-secret-not-real-seed-engineer"
@@ -15,6 +17,7 @@ VALID_ENV = {
     "DB_NAME": "heron",
     "APP_WRITER_PASSWORD": FAKE_WRITER,
     "MCP_READER_PASSWORD": FAKE_READER,
+    "INGEST_WRITER_PASSWORD": FAKE_INGEST,
     "JWT_SECRET_KEY": FAKE_JWT_KEY,
     "SEED_SUPERADMIN_EMAIL": "admin@example.com",
     "SEED_SUPERADMIN_PASSWORD": FAKE_SEED_ADMIN,
@@ -25,20 +28,47 @@ OPTIONAL_SEED_ENV = {
     "SEED_DATA_ANALYST_EMAIL": "analyst@example.com",
     "SEED_DATA_ANALYST_PASSWORD": FAKE_SEED_ANALYST,
 }
-SECRET_VARS = ["APP_WRITER_PASSWORD", "MCP_READER_PASSWORD", "JWT_SECRET_KEY"]
+SECRET_VARS = [
+    "APP_WRITER_PASSWORD",
+    "MCP_READER_PASSWORD",
+    "INGEST_WRITER_PASSWORD",
+    "JWT_SECRET_KEY",
+]
 FAKE_SECRETS = [
     FAKE_WRITER,
     FAKE_READER,
+    FAKE_INGEST,
+    FAKE_COINGECKO,
     FAKE_JWT_KEY,
     FAKE_SEED_ADMIN,
     FAKE_SEED_ENGINEER,
     FAKE_SEED_ANALYST,
 ]
 
+WORKER_VARS = [
+    "COINGECKO_API_KEY",
+    "WORKER_IMAGE_NAME",
+    "DEV_WORKSPACE_PATH",
+    "INGEST_SCHEDULE_ENABLED",
+    "INGEST_SCHEDULE_COINGECKO",
+    "INGEST_SCHEDULE_YAHOO_FINANCE",
+    "INGEST_LOOKBACK_DAYS",
+    "JOB_LOG_RETENTION_DAYS",
+    "JOB_TIMEOUT_SECONDS",
+    "HERON_ALLOW_VENDOR_URL_OVERRIDE",
+    "COINGECKO_BASE_URL",
+]
+
 
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch):
-    for key in [*VALID_ENV, *OPTIONAL_SEED_ENV, "MIGRATOR_PASSWORD", "JWT_TTL_MINUTES"]:
+    for key in [
+        *VALID_ENV,
+        *OPTIONAL_SEED_ENV,
+        *WORKER_VARS,
+        "MIGRATOR_PASSWORD",
+        "JWT_TTL_MINUTES",
+    ]:
         monkeypatch.delenv(key, raising=False)
 
     def apply(**overrides: str | None) -> None:
@@ -111,7 +141,7 @@ def test_invalid_port_does_not_echo_input(env) -> None:
 
 
 def test_secrets_never_in_repr_or_str(env) -> None:
-    env()
+    env(COINGECKO_API_KEY=FAKE_COINGECKO)
     settings = load_settings()
     for rendered in (repr(settings), str(settings), str(settings.model_dump())):
         for fake in FAKE_SECRETS:
@@ -255,3 +285,96 @@ def test_seed_passwords_never_in_repr_or_str(env) -> None:
     for rendered in (repr(settings), str(settings), str(settings.model_dump())):
         for fake in FAKE_SECRETS:
             assert fake not in rendered
+
+
+# --- Worker settings (IP-0003 T-0002) -----------------------------------------
+
+
+def test_worker_settings_defaults(env) -> None:
+    env()
+    settings = load_settings()
+    assert settings.ingest_writer_password.get_secret_value() == FAKE_INGEST
+    assert settings.coingecko_api_key.get_secret_value() == ""
+    assert settings.worker_image_name == "heron-backend:latest"
+    assert settings.dev_workspace_path == ""
+    assert settings.ingest_schedule_enabled is False
+    assert settings.ingest_schedule_coingecko == "0 1 * * *"
+    assert settings.ingest_schedule_yahoo_finance == "15 1 * * *"
+    assert settings.ingest_lookback_days == 30
+    assert settings.job_log_retention_days == 30
+    assert settings.job_timeout_seconds == 900
+    assert settings.heron_allow_vendor_url_override is False
+    assert settings.coingecko_base_url == ""
+
+
+def test_worker_settings_load(env) -> None:
+    env(
+        COINGECKO_API_KEY=f"  {FAKE_COINGECKO}  ",
+        WORKER_IMAGE_NAME="heron-backend:test",
+        DEV_WORKSPACE_PATH="/home/dev/heron-dwh/backend/",
+        INGEST_SCHEDULE_ENABLED="true",
+        INGEST_SCHEDULE_COINGECKO="30  2 * * 1-5",
+        INGEST_LOOKBACK_DAYS="365",
+        JOB_LOG_RETENTION_DAYS="3650",
+        JOB_TIMEOUT_SECONDS="60",
+    )
+    settings = load_settings()
+    assert settings.coingecko_api_key.get_secret_value() == FAKE_COINGECKO
+    assert settings.worker_image_name == "heron-backend:test"
+    assert settings.dev_workspace_path == "/home/dev/heron-dwh/backend"
+    assert settings.ingest_schedule_enabled is True
+    assert settings.ingest_schedule_coingecko == "30 2 * * 1-5"
+
+
+@pytest.mark.parametrize(
+    ("var", "value", "reason"),
+    [
+        ("COINGECKO_API_KEY", "change-me", "is still the change-me placeholder"),
+        ("COINGECKO_API_KEY", "two words", "contains whitespace or control characters"),
+        ("WORKER_IMAGE_NAME", " ", "must be a non-empty image reference"),
+        ("WORKER_IMAGE_NAME", "heron backend", "must be a non-empty image reference"),
+        ("DEV_WORKSPACE_PATH", "relative/backend", "must be an absolute path"),
+        ("DEV_WORKSPACE_PATH", "/srv/../etc", "must be an absolute path"),
+        ("DEV_WORKSPACE_PATH", "/srv/backend:/etc", "must be an absolute path"),
+        ("DEV_WORKSPACE_PATH", "/srv/backend,readonly=false", "must be an absolute path"),
+        ("DEV_WORKSPACE_PATH", "/", "must be the absolute path of the repository"),
+        ("DEV_WORKSPACE_PATH", "/var/run", "must be the absolute path of the repository"),
+        ("INGEST_SCHEDULE_COINGECKO", "every day", "is not a valid 5-field cron expression"),
+        ("INGEST_SCHEDULE_YAHOO_FINANCE", "61 1 * * *", "is not a valid 5-field cron"),
+        ("INGEST_LOOKBACK_DAYS", "0", "is invalid"),
+        ("INGEST_LOOKBACK_DAYS", "366", "is invalid"),
+        ("JOB_LOG_RETENTION_DAYS", "3651", "is invalid"),
+        ("JOB_TIMEOUT_SECONDS", "59", "is invalid"),
+        ("INGEST_SCHEDULE_ENABLED", "maybe", "is invalid"),
+    ],
+)
+def test_bad_worker_setting_fails_without_value(env, var: str, value: str, reason: str) -> None:
+    env(**{var: value})
+    with pytest.raises(SettingsError) as info:
+        load_settings()
+    message = str(info.value)
+    assert f"{var} {reason}" in message
+    if var == "COINGECKO_API_KEY" and value != "change-me":
+        assert value not in message  # a real key value is never echoed
+
+
+def test_vendor_url_override_needs_the_flag(env) -> None:
+    env(COINGECKO_BASE_URL="http://stub-vendor:8080")
+    with pytest.raises(SettingsError) as info:
+        load_settings()
+    assert "COINGECKO_BASE_URL is set but HERON_ALLOW_VENDOR_URL_OVERRIDE is not true" in str(
+        info.value
+    )
+
+
+def test_vendor_url_override_with_the_flag(env) -> None:
+    env(HERON_ALLOW_VENDOR_URL_OVERRIDE="true", COINGECKO_BASE_URL="http://stub-vendor:8080/")
+    assert load_settings().coingecko_base_url == "http://stub-vendor:8080"
+
+
+@pytest.mark.parametrize("value", ["ftp://stub", "stub-vendor:8080", "http://stub vendor"])
+def test_vendor_url_override_must_be_http(env, value: str) -> None:
+    env(HERON_ALLOW_VENDOR_URL_OVERRIDE="true", COINGECKO_BASE_URL=value)
+    with pytest.raises(SettingsError) as info:
+        load_settings()
+    assert "COINGECKO_BASE_URL must be an http:// or https:// URL" in str(info.value)

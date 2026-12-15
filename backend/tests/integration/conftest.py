@@ -12,8 +12,8 @@ in teardown, also when setup fails.
 Safety rules (AGENTS.md):
 - The project name must be `heron-test` or start with `heron-test-`; `heron`
   (the dev project and its pgdata) is refused.
-- Every password, the JWT signing key and every seed password is a fresh
-  fake value
+- Every password, the JWT signing key, every seed password and the
+  CoinGecko key is a fresh fake value
   (`test-secret-not-real-...`). The dev .env is never read: Compose gets an
   empty --env-file, and inherited variables that Compose would interpolate
   are removed from its environment.
@@ -56,11 +56,23 @@ DBT_SCHEMAS = ("staging", "intermediate", "mart")
 APP_SCHEMAS = MIGRATOR_SCHEMAS + DBT_SCHEMAS
 PROBE_TABLE = "it_probe"
 BASELINE_REVISION = "0001_baseline"
-HEAD_REVISION = "0002_auth_schema"
+HEAD_REVISION = "0005_raw_tables"
 
 # Variables Compose would interpolate from the caller's shell, where a shell
 # value beats --env-file. They are removed so only the fake values apply.
-_SCRUBBED_PREFIXES = ("COMPOSE_", "DB_", "POSTGRES_", "JWT_", "SEED_")
+_SCRUBBED_PREFIXES = (
+    "COMPOSE_",
+    "DB_",
+    "POSTGRES_",
+    "JWT_",
+    "SEED_",
+    "COINGECKO_",
+    "WORKER_",
+    "DEV_",
+    "INGEST_",
+    "JOB_",
+    "HERON_ALLOW_",
+)
 
 # Seed accounts (spec 4.4): role -> (email variable, password variable, email).
 SEED_ACCOUNTS = {
@@ -93,6 +105,12 @@ def project_name() -> str:
     return name
 
 
+# In-process app tests run on the host. Point the orchestrator at a closed
+# port so they never touch the host's Docker; health details then report
+# Docker as down, as they would in a real outage.
+UNREACHABLE_DOCKER_HOST = "tcp://127.0.0.1:9"
+
+
 def _fake_secret(label: str) -> str:
     return f"test-secret-not-real-{label}-{secrets.token_hex(8)}"
 
@@ -104,6 +122,7 @@ class ComposeStack:
     superuser_password: str
     jwt_secret_key: str
     seed_passwords: dict[str, str]
+    coingecko_api_key: str
     env_file: Path
     host: str = "127.0.0.1"
     port: int = 0
@@ -119,6 +138,7 @@ class ComposeStack:
             self.superuser_password,
             self.jwt_secret_key,
             *self.seed_passwords.values(),
+            self.coingecko_api_key,
         ]
 
     def seed_env(self) -> dict[str, str]:
@@ -247,6 +267,7 @@ def _compose_environment(stack: ComposeStack) -> dict[str, str]:
             "DB_PORT": "5432",
             "DB_NAME": DB_NAME,
             "JWT_SECRET_KEY": stack.jwt_secret_key,
+            "COINGECKO_API_KEY": stack.coingecko_api_key,
         }
     )
     for role, var in ROLE_PASSWORD_VARS.items():
@@ -289,6 +310,7 @@ def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ComposeStack]:
         superuser_password=_fake_secret("postgres"),
         jwt_secret_key=_fake_secret("jwt"),
         seed_passwords={role: _fake_secret(f"seed-{role}") for role in SEED_ACCOUNTS},
+        coingecko_api_key=_fake_secret("coingecko"),
         env_file=env_file,
     )
     test_stack._compose_env = _compose_environment(test_stack)

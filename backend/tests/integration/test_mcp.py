@@ -23,7 +23,13 @@ from fastmcp.client.transports import StreamableHttpTransport
 
 from src.core.security import JWT_ALGORITHM, issue_access_token
 from src.main import app, lifespan
-from tests.integration.conftest import DB_NAME, SEED_ACCOUNTS, ComposeStack, running_lifespan
+from tests.integration.conftest import (
+    DB_NAME,
+    SEED_ACCOUNTS,
+    UNREACHABLE_DOCKER_HOST,
+    ComposeStack,
+    running_lifespan,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -169,11 +175,13 @@ async def mcp(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> AsyncIter
     monkeypatch.setenv("DB_NAME", DB_NAME)
     monkeypatch.setenv("APP_WRITER_PASSWORD", stack.passwords["app_writer"])
     monkeypatch.setenv("MCP_READER_PASSWORD", stack.passwords["mcp_reader"])
+    monkeypatch.setenv("INGEST_WRITER_PASSWORD", stack.passwords["ingest_writer"])
     monkeypatch.setenv("JWT_SECRET_KEY", stack.jwt_secret_key)
     for key, value in stack.seed_env().items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("JWT_TTL_MINUTES", raising=False)
     monkeypatch.delenv("MIGRATOR_PASSWORD", raising=False)
+    monkeypatch.setenv("DOCKER_HOST", UNREACHABLE_DOCKER_HOST)
     async with running_lifespan(lifespan, app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
