@@ -922,6 +922,7 @@ class Orchestrator:
         self._maintenance: asyncio.Task | None = None
         self._reconcile_lock = asyncio.Lock()
         self._queue_checks: set[asyncio.Task] = set()
+        self._stopping = False
         self.redactor = Redactor(_secret_values(settings))
 
     # -- readiness ---------------------------------------------------------
@@ -998,6 +999,7 @@ class Orchestrator:
     async def stop(self) -> None:
         """Stop following containers. Running workers keep running; the next
         backend start re-attaches them (reconciliation)."""
+        self._stopping = True  # no new queue checks from here on
         tasks = [
             t
             for t in (self._maintenance, *self._monitors.values(), *self._queue_checks)
@@ -1083,6 +1085,8 @@ class Orchestrator:
         return enqueued
 
     def _schedule_queue_check(self) -> None:
+        if self._stopping:
+            return
         task = asyncio.create_task(self.check_dbt_queue(), name="heron-dbt-queue")
         self._queue_checks.add(task)
         task.add_done_callback(self._queue_checks.discard)
@@ -1107,6 +1111,11 @@ class Orchestrator:
             self._launching.add(job_id)
         try:
             await self._launch_dbt(job_id)
+        except asyncio.CancelledError:
+            # Cancelled mid-launch (shutdown): the claimed job is RUNNING; the
+            # next reconciliation re-attaches its container or fails it as lost.
+            self.request_reconcile()
+            raise
         finally:
             self._launching.discard(job_id)
         return job_id

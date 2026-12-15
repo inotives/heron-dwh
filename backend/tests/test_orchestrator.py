@@ -1326,3 +1326,28 @@ async def test_a_dbt_worker_secret_in_its_result_never_reaches_the_job() -> None
     assert job["status"] == "SUCCESS"
     assert DBT not in json.dumps(job["metadata"])
     assert DBT not in "".join(entry["line"] for entry in store.logs[queued])
+
+
+@pytest.mark.parametrize("state", ["running", "exited"])
+async def test_a_reattached_dbt_job_is_parsed_as_dbt(state) -> None:
+    store = FakeStore()
+    job_id = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    name = f"heron-test-job-worker-{job_id}"
+    store.jobs[job_id].update(status="RUNNING", started_at=T0, name=name)
+    orch, gateway, store = _orchestrator(store=store)
+    await _ready(orch)
+    _container(gateway, job_id, state)
+    gateway.scripts[str(job_id)] = Script([(STDOUT, _dbt_success(job_id))])
+    assert await orch.reconcile()
+    await _settle(orch)
+    job = store.jobs[job_id]
+    assert (job["status"], job["reason"]) == ("SUCCESS", None)  # not invalid_result
+    assert job["metadata"]["result"]["build"]["nodes"] == 14
+
+
+async def test_no_queue_check_starts_after_stop() -> None:
+    orch, _, _ = _orchestrator()
+    await _ready(orch)
+    await orch.stop()
+    orch._schedule_queue_check()
+    assert orch._queue_checks == set()
