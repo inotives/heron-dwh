@@ -213,7 +213,10 @@ def test_a_failing_yahoo_run_does_not_block_coingecko_marts(
 
 
 def test_queue_while_a_build_runs(live: Live, stack: ComposeStack) -> None:
-    """Live dbt worker, coalescing behind a running build, and restarts."""
+    """Live dbt worker, coalescing behind a running build, and restarts.
+
+    `_hold_mart` needs `mart.fct_daily_ohlcv` to exist, so this test relies on
+    an earlier build in the run (the first test of this module)."""
     stack.wait_jobs_idle()
     with _hold_mart(stack):
         first = live.request("POST", "/api/v1/dbt/trigger")

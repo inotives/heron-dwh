@@ -599,7 +599,18 @@ def parse_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str
 
 
 _DBT_COUNT_KEYS: Final = frozenset(
-    {"success", "error", "fail", "warn", "pass", "skipped", "runtime error", "other"}
+    {
+        "success",
+        "error",
+        "fail",
+        "warn",
+        "pass",
+        "skipped",
+        "runtime error",
+        "no-op",
+        "partial success",
+        "other",
+    }
 )
 # A dbt unique_id: resource type, package, dotted name (same rule as src.worker).
 _UNIQUE_ID: Final = re.compile(

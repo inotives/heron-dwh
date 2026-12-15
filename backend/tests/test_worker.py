@@ -624,6 +624,15 @@ def test_dbt_unreadable_run_results_fail(dbt_env, monkeypatch) -> None:
     assert (code, result["error"]) == (1, "missing_run_results")
 
 
+def test_dbt_no_op_is_counted_and_not_failed(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    nodes = [_node("model.heron.a", "success"), _node("operation.heron.hook", "no-op")]
+    _, result = _run_dbt_main(monkeypatch, FakeDbt(target, 0, nodes))
+    assert result["status"] == "success"
+    assert result["build"]["counts"] == {"no-op": 1, "success": 1}
+    assert (result["build"]["failed"], result["build"]["failed_total"]) == ([], 0)
+
+
 def test_dbt_unknown_status_counts_as_other_and_failed(dbt_env, monkeypatch) -> None:
     target = dbt_env()
     nodes = [_node("model.heron.a", "something new")]

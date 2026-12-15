@@ -393,11 +393,22 @@ DBT_ERROR: Final = "dbt_error"
 MISSING_RUN_RESULTS: Final = "missing_run_results"
 MAX_FAILED_IDS: Final = 50
 PROJECT_DIR: Final = Path(__file__).resolve().parents[1]
-# dbt node statuses counted in the result; anything else counts as "other".
+# dbt node statuses counted in the result; anything else counts as "other"
+# and as failed (fail closed). "no-op" is a node with nothing to do.
 DBT_STATUSES: Final = frozenset(
-    {"success", "error", "fail", "warn", "pass", "skipped", "runtime error"}
+    {
+        "success",
+        "error",
+        "fail",
+        "warn",
+        "pass",
+        "skipped",
+        "runtime error",
+        "no-op",
+        "partial success",
+    }
 )
-FAILED_STATUSES: Final = frozenset({"error", "fail", "runtime error"})
+FAILED_STATUSES: Final = frozenset({"error", "fail", "runtime error", "partial success"})
 # A dbt unique_id: resource type, package and dotted names. Never message text.
 UNIQUE_ID: Final = re.compile(
     r"(?:model|test|seed|snapshot|source|unit_test|operation|analysis|exposure|metric"

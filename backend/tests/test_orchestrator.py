@@ -1351,3 +1351,10 @@ async def test_no_queue_check_starts_after_stop() -> None:
     await orch.stop()
     orch._schedule_queue_check()
     assert orch._queue_checks == set()
+
+
+def test_dbt_result_accepts_every_worker_status_key() -> None:
+    job_id = uuid4()
+    counts = {"no-op": 1, "partial success": 1, "other": 1, "success": 2}
+    parsed = parse_dbt_result(_dbt_line(job_id, build_counts=counts), job_id, DBT_REDACTOR)
+    assert parsed is not None and parsed["build"]["counts"] == counts
