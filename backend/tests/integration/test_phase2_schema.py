@@ -126,7 +126,9 @@ def one_job_row(conns) -> Iterator[None]:
     try:
         yield
     finally:
-        migrator.execute("DELETE FROM audit.job_runs")
+        migrator.execute(
+            "DELETE FROM audit.job_runs WHERE id = '00000000-0000-4000-8000-0000000000b0'"
+        )
 
 
 def _fails(conn: psycopg.Connection, sql: str, error: type[Exception]) -> bool:
@@ -333,6 +335,8 @@ CHECK = errors.CheckViolation
             "VALUES ('ingest', 'coingecko', 'RUNNING', 'manual', now())",
             CHECK,
         ),
+        # A RUNNING job has started_at.
+        (f"{JOB_COLUMNS}) VALUES ('ingest', 'coingecko', 'RUNNING', 'manual')", CHECK),
         (
             f"{JOB_COLUMNS}, triggered_by) VALUES "
             "('ingest', 'coingecko', 'PENDING', 'manual', '00000000-0000-4000-8000-00000000dead')",
@@ -349,13 +353,19 @@ def test_one_active_job_per_source(conns) -> None:
     with conn.transaction(force_rollback=True):
         conn.execute(f"{JOB_COLUMNS}) VALUES ('ingest', 'coingecko', 'PENDING', 'manual')")
         # The other source and a finished job of the same source are fine.
-        conn.execute(f"{JOB_COLUMNS}) VALUES ('ingest', 'yahoo_finance', 'RUNNING', 'schedule')")
+        conn.execute(
+            f"{JOB_COLUMNS}, started_at) "
+            "VALUES ('ingest', 'yahoo_finance', 'RUNNING', 'schedule', now())"
+        )
         conn.execute(
             f"{JOB_COLUMNS}, finished_at) "
             "VALUES ('ingest', 'coingecko', 'SUCCESS', 'manual', now())"
         )
         with pytest.raises(errors.UniqueViolation), conn.transaction():
-            conn.execute(f"{JOB_COLUMNS}) VALUES ('ingest', 'coingecko', 'RUNNING', 'schedule')")
+            conn.execute(
+                f"{JOB_COLUMNS}, started_at) "
+                "VALUES ('ingest', 'coingecko', 'RUNNING', 'schedule', now())"
+            )
 
 
 @pytest.mark.parametrize(
@@ -411,3 +421,26 @@ def test_raw_request_params_must_be_object(conns) -> None:
         "'00000000-0000-4000-8000-0000000000a1', 'bitcoin', '[]', '{}')"
     )
     assert _fails(conns["ingest_writer"], sql, errors.CheckViolation)
+
+
+@pytest.mark.parametrize("table", ("raw.coingecko_market_chart", "raw.yahoo_finance_ohlcv"))
+def test_raw_one_row_per_asset_per_batch(conns, table: str) -> None:
+    conn = conns["ingest_writer"]
+    insert = (
+        f"INSERT INTO {table} (batch_id, asset_id, external_id, request_params, payload) "
+        "SELECT gen_random_uuid(), %s, 'x', '{}', '{}' RETURNING batch_id"
+    )
+    with conn.transaction(force_rollback=True):
+        batch = conn.execute(insert, (ASSET_ID,)).fetchone()[0]
+        # Another asset in the same batch is fine; the same asset again is not.
+        conn.execute(
+            f"INSERT INTO {table} (batch_id, asset_id, external_id, request_params, payload) "  # noqa: S608
+            "VALUES (%s, gen_random_uuid(), 'y', '{}', '{}')",
+            (batch,),
+        )
+        with pytest.raises(errors.UniqueViolation), conn.transaction():
+            conn.execute(
+                f"INSERT INTO {table} (batch_id, asset_id, external_id, request_params, payload) "  # noqa: S608
+                "VALUES (%s, %s, 'x', '{}', '{}')",
+                (batch, ASSET_ID),
+            )

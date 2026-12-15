@@ -11,6 +11,7 @@ Rules kept in the database:
   with status PENDING or RUNNING. A second trigger fails on it (409).
 - A FAILED job has a failure_reason from a fixed list; no other status has one.
 - A finished job (SUCCESS or FAILED) has finished_at; an unfinished one has not.
+- A RUNNING job has started_at; reconciliation times it out from there.
 - job_logs lines are ordered by seq within a job, and deleted with their job.
   Retention prunes job_logs by ts and keeps job_runs.
 
@@ -85,6 +86,8 @@ UPGRADE = (
             CHECK ((status = 'FAILED') = (failure_reason IS NOT NULL)),
         CONSTRAINT job_runs_finished_at_check
             CHECK ((status IN ('SUCCESS', 'FAILED')) = (finished_at IS NOT NULL)),
+        CONSTRAINT job_runs_running_has_started_at
+            CHECK (status <> 'RUNNING' OR started_at IS NOT NULL),
         CONSTRAINT job_runs_args_object CHECK (jsonb_typeof(args) = 'object'),
         CONSTRAINT job_runs_metadata_object CHECK (jsonb_typeof(metadata) = 'object')
     )

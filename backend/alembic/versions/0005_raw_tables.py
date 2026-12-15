@@ -10,6 +10,9 @@ SELECT (and its sequence), `dbt_transformer` gets SELECT. Nobody but the owner
 can UPDATE or DELETE, so raw stays append-only at runtime. `app_writer` and
 `mcp_reader` get nothing. This revision adds no grants.
 
+`UNIQUE (batch_id, asset_id)` enforces the grain: a worker bug that writes an
+asset twice in one run fails the run instead of adding duplicates.
+
 There is no foreign key to `config`: raw is an independent landing zone, and
 the ids are the values the worker saw when it ran.
 
@@ -44,10 +47,10 @@ def _create(table: str) -> tuple[str, ...]:
             ingested_at timestamptz NOT NULL DEFAULT now(),
             CONSTRAINT {table}_pkey PRIMARY KEY (id),
             CONSTRAINT {table}_request_params_object
-                CHECK (jsonb_typeof(request_params) = 'object')
+                CHECK (jsonb_typeof(request_params) = 'object'),
+            CONSTRAINT {table}_batch_asset_key UNIQUE (batch_id, asset_id)
         )
         """,
-        f"CREATE INDEX {table}_batch_id_idx ON raw.{table} (batch_id)",
         f"CREATE INDEX {table}_asset_ingested_idx ON raw.{table} (asset_id, ingested_at)",
     )
 
