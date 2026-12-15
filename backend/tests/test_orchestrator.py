@@ -568,8 +568,13 @@ def _fixed_id(store: FakeStore, job_id: UUID):
     return create
 
 
+def store_logs(gateway, job_id):
+    return gateway.store.logs[job_id]
+
+
 async def _run(script_for, **kwargs):
     orch, gateway, store = _orchestrator(**kwargs)
+    gateway.store = store
     await _ready(orch)
     job_id = uuid4()
     store.create = _fixed_id(store, job_id)
@@ -839,6 +844,9 @@ async def test_a_stream_cut_while_running_is_followed_again() -> None:
     )
     assert job["status"] == "SUCCESS"
     assert gateway.follows[f"c-{job_id}"] == 2
+    stored = [line["line"] for line in store_logs(gateway, job_id)]
+    assert "half a line" in stored  # read again whole, not stored as a fragment
+    assert "half a li" not in stored
 
 
 async def test_validator_ties_vendor_url_variables_to_the_setting() -> None:

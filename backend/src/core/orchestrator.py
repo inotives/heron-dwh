@@ -75,6 +75,7 @@ LOG_FLUSH_SECONDS: Final = 1.0
 MAINTENANCE_INTERVAL_SECONDS: Final = 30.0
 DOCKER_PING_TIMEOUT_SECONDS: Final = 5.0
 KILL_RETRY_SECONDS: Final = 30.0
+REFOLLOW_DELAY_SECONDS: Final = 1.0
 
 # The only variables a worker may receive (D17). COINGECKO_* only for coingecko.
 WORKER_ENV_BASE: Final = frozenset(
@@ -807,7 +808,8 @@ class Orchestrator:
             capture.feed(*item)
             if len(capture.pending) >= LOG_BATCH_LINES:
                 await self._flush(monitor.job_id, capture)
-        capture.close()
+        # An unfinished last line stays buffered: the caller stores it with
+        # close() only once the worker has stopped.
         await self._flush(monitor.job_id, capture)
 
     async def _flush(self, job_id: UUID, capture: LogCapture) -> None:
@@ -833,6 +835,8 @@ class Orchestrator:
                 await self._follow(monitor, capture)
                 info = await self._call(self._gateway.inspect, monitor.container_id)
                 if info is None or not info.running:
+                    capture.close()
+                    await self._flush(monitor.job_id, capture)
                     break
                 # The stream ended while the worker still runs (docker-proxy
                 # cuts idle connections after 10 minutes): follow again. Docker
@@ -840,6 +844,7 @@ class Orchestrator:
                 # skip the complete lines already seen; a half-read line is
                 # read again whole.
                 capture = LogCapture(self.redactor, skip_seq=capture.seq)
+                await asyncio.sleep(REFOLLOW_DELAY_SECONDS)
             exit_code = await self._call(self._gateway.wait, monitor.container_id)
         except asyncio.CancelledError:
             if killer is not None:
