@@ -83,5 +83,7 @@ def downgrade() -> None:
         "ALTER TABLE config.tracked_assets ADD CONSTRAINT tracked_assets_asset_class_check "
         "CHECK (asset_class IN ('crypto', 'equity', 'etf'))"
     )
+    # Like 0005, the raw tables are dropped without a data guard: raw is a
+    # replayable landing zone, unlike the audit history 0006 protects.
     for table in reversed(RAW_TABLES):
         op.execute(f"DROP TABLE raw.{table}")

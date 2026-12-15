@@ -58,8 +58,11 @@ def _fails(conn: psycopg.Connection, sql: str, error: type[Exception]) -> bool:
     return False
 
 
-def _clear_active_jobs(conn: psycopg.Connection) -> None:
-    conn.execute("DELETE FROM audit.job_runs WHERE status IN ('PENDING', 'RUNNING')")
+def _clear_active_jobs(conn: psycopg.Connection, *, dbt_only: bool = True) -> None:
+    # Inside the caller's rolled-back transaction. Clear only what the test
+    # inserts, so the row locks taken here stay as few as possible.
+    scope = "job_type = 'dbt' AND " if dbt_only else ""
+    conn.execute(f"DELETE FROM audit.job_runs WHERE {scope}status IN ('PENDING', 'RUNNING')")  # noqa: S608
 
 
 def _catalogue_sql(operation: str, table: str) -> str:
@@ -197,7 +200,7 @@ def test_at_most_one_dbt_job_per_status(conns, status_columns) -> None:
 def test_queue_holds_one_pending_and_one_running_and_finished_history(conns) -> None:
     conn = conns["app_writer"]
     with conn.transaction(force_rollback=True):
-        _clear_active_jobs(conn)
+        _clear_active_jobs(conn, dbt_only=False)
         conn.execute(f"{JOB_COLUMNS}) VALUES ('dbt', NULL, 'PENDING', 'dag')")
         conn.execute(f"{JOB_COLUMNS}, started_at) VALUES ('dbt', NULL, 'RUNNING', 'dag', now())")
         for _ in range(2):
