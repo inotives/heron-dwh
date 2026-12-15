@@ -182,7 +182,8 @@ def test_ingestion_success_runs_a_dbt_build_end_to_end(live: Live, stack: Compos
     assets = _mart(stack, "SELECT symbol, coingecko_id FROM mart.dim_assets WHERE symbol = 'BTC'")
     assert assets == [("BTC", "bitcoin")]
     logs = live.request("GET", f"/api/v1/jobs/{dbt_id}/logs").json()["lines"]
-    assert json.loads(logs[-1]["line"])["heron_result"] == 1
+    stdout = [line["line"] for line in logs if line["stream"] == "stdout"]
+    assert json.loads(stdout[-1])["heron_result"] == 1  # stderr may interleave after it
 
 
 def test_a_failing_yahoo_run_does_not_block_coingecko_marts(
