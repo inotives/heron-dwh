@@ -56,6 +56,8 @@ MAX_FILE_BYTES: Final = 2 * 1024 * 1024
 MAX_REPORTED_ERRORS: Final = 50
 CONNECT_TIMEOUT_SECONDS: Final = 10.0
 YAHOO: Final = "yahoo_finance"
+# A vendor id maps to one asset only (0003_config_registry).
+TICKER_TAKEN: Final = "asset_source_mappings_source_external_key"
 
 UPSERT_ASSET: Final = """
     INSERT INTO config.tracked_assets (symbol, name, asset_class, metadata)
@@ -305,7 +307,11 @@ async def write(
                             },
                         )
                     ).all()
-            except IntegrityError:
+            except IntegrityError as exc:
+                if TICKER_TAKEN not in str(exc.orig):
+                    raise ImportError_(
+                        [f"{PARAMS_FILE}:{row.line}: rejected by the database"]
+                    ) from None
                 raise ImportError_(
                     [f"{PARAMS_FILE}:{row.line}: ticker is already mapped to another asset"]
                 ) from None
