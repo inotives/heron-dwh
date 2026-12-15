@@ -56,8 +56,10 @@ from src.sources import CATALOGUE_SOURCES, SourceName
 logger = logging.getLogger(__name__)
 
 JOB_TYPE_INGEST: Final = "ingest"
+JOB_TYPE_DBT: Final = "dbt"
 WORKER_USER: Final = "10001:10001"
 WORKER_COMMAND: Final = ("python", "-m", "src.worker", "ingest")
+DBT_WORKER_COMMAND: Final = ("python", "-m", "src.worker", "dbt")
 TMPFS: Final = {"/tmp": "rw,noexec,nosuid,nodev,size=64m"}  # noqa: S108 - container path
 MEMORY_LIMIT: Final = 512 * 1024 * 1024
 NANO_CPUS: Final = 1_000_000_000
@@ -94,6 +96,25 @@ WORKER_ENV_BASE: Final = frozenset(
 WORKER_ENV_COINGECKO: Final = frozenset(
     {"COINGECKO_API_KEY", "COINGECKO_BASE_URL", "HERON_ALLOW_VENDOR_URL_OVERRIDE"}
 )
+# A dbt worker's whole environment (IP-0004): dbt_transformer only, no vendor key.
+WORKER_ENV_DBT: Final = frozenset(
+    {
+        "DB_HOST",
+        "DB_PORT",
+        "DB_NAME",
+        "DBT_ENV_SECRET_TRANSFORMER_PASSWORD",
+        "HERON_JOB_RUN_ID",
+        "DBT_PROFILES_DIR",
+        "DBT_TARGET_PATH",
+        "DBT_LOG_PATH",
+        "HOME",
+    }
+)
+DBT_PATHS: Final = {
+    "DBT_PROFILES_DIR": WORKSPACE_MOUNT,
+    "DBT_TARGET_PATH": "/tmp/dbt/target",  # noqa: S108 - the worker's tmpfs
+    "DBT_LOG_PATH": "/tmp/dbt/logs",  # noqa: S108
+}
 CREATE_KWARGS: Final = frozenset(
     {
         "image",
@@ -198,11 +219,24 @@ def worker_environment(
     return env
 
 
-def worker_labels(project: str, job_id: UUID) -> dict[str, str]:
+def dbt_worker_environment(settings: Settings, job_id: UUID) -> dict[str, str]:
+    """A dbt worker's whole environment, from an explicit list (IP-0004)."""
+    return {
+        "DB_HOST": settings.db_host,
+        "DB_PORT": str(settings.db_port),
+        "DB_NAME": settings.db_name,
+        "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": settings.dbt_transformer_password.get_secret_value(),
+        "HERON_JOB_RUN_ID": str(job_id),
+        **DBT_PATHS,
+        "HOME": "/tmp",  # noqa: S108 - the worker's tmpfs
+    }
+
+
+def worker_labels(project: str, job_id: UUID, job_type: str = JOB_TYPE_INGEST) -> dict[str, str]:
     return {
         MANAGED_LABEL: "true",
         JOB_RUN_LABEL: str(job_id),
-        JOB_TYPE_LABEL: JOB_TYPE_INGEST,
+        JOB_TYPE_LABEL: job_type,
         PROJECT_LABEL: project,
     }
 
@@ -215,12 +249,50 @@ def build_launch_spec(
     source: SourceName,
     days: int,
 ) -> LaunchSpec:
+    """An ingestion worker: data, then egress for the vendor (D18)."""
+    create = _create_kwargs(
+        settings,
+        project,
+        networks,
+        job_id,
+        WORKER_COMMAND,
+        worker_environment(settings, source, job_id, days),
+        JOB_TYPE_INGEST,
+    )
+    return LaunchSpec(create=create, connect=(networks.egress,))
+
+
+def build_dbt_launch_spec(
+    settings: Settings, project: str, networks: Networks, job_id: UUID
+) -> LaunchSpec:
+    """A dbt worker: the data network only, never egress (D18, IP-0004)."""
+    create = _create_kwargs(
+        settings,
+        project,
+        networks,
+        job_id,
+        DBT_WORKER_COMMAND,
+        dbt_worker_environment(settings, job_id),
+        JOB_TYPE_DBT,
+    )
+    return LaunchSpec(create=create, connect=())
+
+
+def _create_kwargs(
+    settings: Settings,
+    project: str,
+    networks: Networks,
+    job_id: UUID,
+    command: tuple[str, ...],
+    environment: dict[str, str],
+    job_type: str,
+) -> dict[str, Any]:
     create: dict[str, Any] = {
         "image": settings.worker_image_name,
-        "command": list(WORKER_COMMAND),
+        "command": list(command),
         "name": container_name(project, job_id),
-        "environment": worker_environment(settings, source, job_id, days),
-        "labels": worker_labels(project, job_id),
+        "environment": environment,
+        "labels": worker_labels(project, job_id, job_type),
         "user": WORKER_USER,
         "privileged": False,
         "cap_drop": ["ALL"],
@@ -239,7 +311,7 @@ def build_launch_spec(
     }
     if settings.dev_workspace_path:
         create["volumes"] = {settings.dev_workspace_path: {"bind": WORKSPACE_MOUNT, "mode": "ro"}}
-    return LaunchSpec(create=create, connect=(networks.egress,))
+    return create
 
 
 def _require(condition: bool, what: str) -> None:
@@ -248,19 +320,27 @@ def _require(condition: bool, what: str) -> None:
 
 
 def validate_launch_spec(
-    spec: LaunchSpec, settings: Settings, project: str, networks: Networks, job_id: UUID
+    spec: LaunchSpec,
+    settings: Settings,
+    project: str,
+    networks: Networks,
+    job_id: UUID,
+    job_type: str = JOB_TYPE_INGEST,
 ) -> None:
-    """Check the built spec against the fixed template; raise on any difference.
+    """Check the built spec against its job type's fixed template; raise on any difference.
 
     The error names the failed rule only, never a value from the spec.
     """
+    _require(job_type in (JOB_TYPE_INGEST, JOB_TYPE_DBT), "job type not allowed")
+    dbt = job_type == JOB_TYPE_DBT
     create = spec.create
     _require(set(create) <= CREATE_KWARGS, "unknown docker argument")
     _require(set(CREATE_KWARGS - {"volumes"}) <= set(create), "missing docker argument")
     _require(create["image"] == settings.worker_image_name, "image not allowed")
-    _require(create["command"] == list(WORKER_COMMAND), "command not allowed")
+    command = DBT_WORKER_COMMAND if dbt else WORKER_COMMAND
+    _require(create["command"] == list(command), "command not allowed")
     _require(create["name"] == container_name(project, job_id), "name not allowed")
-    _require(create["labels"] == worker_labels(project, job_id), "labels not allowed")
+    _require(create["labels"] == worker_labels(project, job_id, job_type), "labels not allowed")
     _require(create["user"] == WORKER_USER, "user not allowed")
     _require(create["privileged"] is False, "privileged not allowed")
     _require(create["cap_drop"] == ["ALL"], "capabilities not allowed")
@@ -275,7 +355,8 @@ def validate_launch_spec(
     _require(create["detach"] is True, "attached run not allowed")
     _require(create["tty"] is False and create["stdin_open"] is False, "tty not allowed")
     _require(create["network"] == networks.data, "network not allowed")
-    _require(tuple(spec.connect) == (networks.egress,), "networks not allowed")
+    connect = () if dbt else (networks.egress,)
+    _require(tuple(spec.connect) == connect, "networks not allowed")
     expected_volumes = (
         {settings.dev_workspace_path: {"bind": WORKSPACE_MOUNT, "mode": "ro"}}
         if settings.dev_workspace_path
@@ -284,6 +365,26 @@ def validate_launch_spec(
     _require(create.get("volumes") == expected_volumes, "mounts not allowed")
     env = create["environment"]
     _require(isinstance(env, dict), "environment not allowed")
+    _require(all(isinstance(v, str) for v in env.values()), "environment not allowed")
+    if dbt:
+        # Exactly the dbt list: no ingestion password, no vendor key (D17).
+        _require(set(env) == WORKER_ENV_DBT, "environment not allowed")
+        _require(env["HERON_JOB_RUN_ID"] == str(job_id), "environment not allowed")
+        _require(all(env[k] == v for k, v in DBT_PATHS.items()), "environment not allowed")
+        _require(
+            env["DBT_ENV_SECRET_TRANSFORMER_PASSWORD"]
+            == settings.dbt_transformer_password.get_secret_value(),
+            "environment not allowed",
+        )
+        _require(
+            not set(env.values()) & _other_secrets(settings, keep="dbt"),
+            "environment not allowed",
+        )
+        return
+    _require(
+        not set(env.values()) & _other_secrets(settings, keep="ingest"),
+        "environment not allowed",
+    )
     allowed_env = WORKER_ENV_BASE
     if env.get("HERON_SOURCE") == SourceName.COINGECKO.value:
         allowed_env = allowed_env | {"COINGECKO_API_KEY"}
@@ -292,6 +393,18 @@ def validate_launch_spec(
     _require(set(env) <= allowed_env, "environment not allowed")
     _require(WORKER_ENV_BASE - {"HOME", "XDG_CACHE_HOME"} <= set(env), "environment incomplete")
     _require(env["HERON_JOB_RUN_ID"] == str(job_id), "environment not allowed")
+
+
+def _other_secrets(settings: Settings, keep: str) -> set[str]:
+    """Every secret the backend holds except the worker's own credentials."""
+    own = {
+        "ingest": {
+            settings.ingest_writer_password.get_secret_value(),
+            settings.coingecko_api_key.get_secret_value(),
+        },
+        "dbt": {settings.dbt_transformer_password.get_secret_value()},
+    }[keep]
+    return {value for value in _secret_values(settings) if value} - own
 
 
 # --- Log capture and the result line -----------------------------------------
@@ -456,6 +569,65 @@ def parse_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str
             "catalogues": clean_catalogues,
         }
     except TypeError, ValueError:
+        return None
+
+
+_DBT_COUNT_KEYS: Final = frozenset(
+    {"success", "error", "fail", "warn", "pass", "skipped", "runtime error", "other"}
+)
+_UNIQUE_ID: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,255}")
+MAX_DBT_FAILED_IDS: Final = 50
+
+
+def parse_dbt_result(line: str | None, job_id: UUID) -> dict[str, Any] | None:
+    """A dbt worker's result as a fixed-shape dict, or None if the line is invalid.
+
+    Only counts, the elapsed time and failed node ids (unique_id shape, at most
+    50) are kept: never dbt messages or SQL (IP-0004 dbt worker contract).
+    """
+    if not line or len(line) > MAX_RESULT_CHARS:
+        return None
+    try:
+        body = json.loads(line, parse_constant=_reject_constant)
+        if not isinstance(body, dict) or body.get("heron_result") != 1:
+            return None
+        if body.get("status") not in {"success", "failed"}:
+            return None
+        if body.get("job_run_id") != str(job_id):
+            return None
+        build = body.get("build")
+        clean_build = None
+        if build is not None:
+            if not isinstance(build, dict):
+                return None
+            counts = build.get("counts")
+            failed = build.get("failed")
+            if not isinstance(counts, dict) or set(counts) - _DBT_COUNT_KEYS:
+                return None
+            if not isinstance(failed, list) or len(failed) > MAX_DBT_FAILED_IDS:
+                return None
+            if not all(isinstance(i, str) and _UNIQUE_ID.fullmatch(i) for i in failed):
+                return None
+            elapsed = build.get("elapsed_seconds")
+            if elapsed is not None and (
+                isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed < 0
+            ):
+                return None
+            clean_build = {
+                "counts": {key: _count(value) for key, value in sorted(counts.items())},
+                "nodes": _count(build.get("nodes", 0)),
+                "elapsed_seconds": elapsed,
+                "failed": list(failed),
+                "failed_total": _count(build.get("failed_total", 0)),
+            }
+        if body["status"] == "success" and clean_build is None:
+            return None
+        return {
+            "status": body["status"],
+            "error": _code(body.get("error")),
+            "build": clean_build,
+        }
+    except ValueError, TypeError:
         return None
 
 
@@ -984,6 +1156,7 @@ def _secret_values(settings: Settings) -> list[str]:
         settings.app_writer_password,
         settings.mcp_reader_password,
         settings.ingest_writer_password,
+        settings.dbt_transformer_password,
         settings.jwt_secret_key,
         settings.coingecko_api_key,
         settings.seed_superadmin_password,

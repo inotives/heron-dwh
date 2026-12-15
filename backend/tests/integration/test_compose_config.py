@@ -42,6 +42,7 @@ def test_backend_holds_only_its_own_role_passwords(stack, environments) -> None:
     env = environments["backend"]
     assert sorted(key for key in env if key.endswith("_PASSWORD")) == [
         "APP_WRITER_PASSWORD",
+        "DBT_TRANSFORMER_PASSWORD",
         "INGEST_WRITER_PASSWORD",
         "MCP_READER_PASSWORD",
         "SEED_DATA_ANALYST_PASSWORD",

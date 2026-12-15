@@ -112,6 +112,9 @@ services:
       # Passed only to ingestion workers; the backend never connects as
       # ingest_writer (D17).
       INGEST_WRITER_PASSWORD: ${INGEST_WRITER_PASSWORD:?INGEST_WRITER_PASSWORD is required}
+      # Passed only to dbt workers; the backend never connects as
+      # dbt_transformer (IP-0004).
+      DBT_TRANSFORMER_PASSWORD: ${DBT_TRANSFORMER_PASSWORD:?DBT_TRANSFORMER_PASSWORD is required}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
       JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-60}
       # Seed accounts (spec 4.4). The data_engineer and data_analyst pairs are

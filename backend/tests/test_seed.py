@@ -20,6 +20,7 @@ def _settings(**seed: str) -> Settings:
         app_writer_password="test-secret-not-real-writer",
         mcp_reader_password="test-secret-not-real-reader",
         ingest_writer_password="test-secret-not-real-ingest",
+        dbt_transformer_password="test-secret-not-real-dbt",
         jwt_secret_key="test-secret-not-real-jwt-signing-key-0123456789",
         seed_superadmin_email="Admin@Example.com",
         seed_superadmin_password=FAKE_ADMIN,

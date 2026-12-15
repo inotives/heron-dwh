@@ -5,6 +5,7 @@ from src.core.config import Settings, SettingsError, load_settings
 FAKE_WRITER = "test-secret-not-real-writer"
 FAKE_READER = "test-secret-not-real-reader"
 FAKE_INGEST = "test-secret-not-real-ingest"
+FAKE_DBT = "test-secret-not-real-dbt"
 FAKE_COINGECKO = "test-secret-not-real-coingecko-key"
 FAKE_JWT_KEY = "test-secret-not-real-jwt-signing-key-0123456789"
 FAKE_SEED_ADMIN = "test-secret-not-real-seed-admin"
@@ -18,6 +19,7 @@ VALID_ENV = {
     "APP_WRITER_PASSWORD": FAKE_WRITER,
     "MCP_READER_PASSWORD": FAKE_READER,
     "INGEST_WRITER_PASSWORD": FAKE_INGEST,
+    "DBT_TRANSFORMER_PASSWORD": FAKE_DBT,
     "JWT_SECRET_KEY": FAKE_JWT_KEY,
     "SEED_SUPERADMIN_EMAIL": "admin@example.com",
     "SEED_SUPERADMIN_PASSWORD": FAKE_SEED_ADMIN,
@@ -32,12 +34,14 @@ SECRET_VARS = [
     "APP_WRITER_PASSWORD",
     "MCP_READER_PASSWORD",
     "INGEST_WRITER_PASSWORD",
+    "DBT_TRANSFORMER_PASSWORD",
     "JWT_SECRET_KEY",
 ]
 FAKE_SECRETS = [
     FAKE_WRITER,
     FAKE_READER,
     FAKE_INGEST,
+    FAKE_DBT,
     FAKE_COINGECKO,
     FAKE_JWT_KEY,
     FAKE_SEED_ADMIN,

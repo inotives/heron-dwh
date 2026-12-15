@@ -176,6 +176,7 @@ async def mcp(stack: ComposeStack, monkeypatch: pytest.MonkeyPatch) -> AsyncIter
     monkeypatch.setenv("APP_WRITER_PASSWORD", stack.passwords["app_writer"])
     monkeypatch.setenv("MCP_READER_PASSWORD", stack.passwords["mcp_reader"])
     monkeypatch.setenv("INGEST_WRITER_PASSWORD", stack.passwords["ingest_writer"])
+    monkeypatch.setenv("DBT_TRANSFORMER_PASSWORD", stack.passwords["dbt_transformer"])
     monkeypatch.setenv("JWT_SECRET_KEY", stack.jwt_secret_key)
     for key, value in stack.seed_env().items():
         monkeypatch.setenv(key, value)

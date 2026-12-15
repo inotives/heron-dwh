@@ -34,8 +34,10 @@ from src.core.orchestrator import (
     NoActiveMappings,
     Orchestrator,
     OrchestratorUnavailable,
+    build_dbt_launch_spec,
     build_launch_spec,
     decide,
+    parse_dbt_result,
     parse_result,
     validate_launch_spec,
 )
@@ -45,6 +47,7 @@ from src.sources import SourceName
 WRITER = "test-secret-not-real-writer"
 READER = "test-secret-not-real-reader"
 INGEST = "test-secret-not-real-ingest"
+DBT = "test-secret-not-real-dbt"
 JWT = "test-secret-not-real-jwt-signing-key-0123456789"
 VENDOR = "test-secret-not-real-coingecko"
 ADMIN = "test-secret-not-real-seed-admin"
@@ -61,6 +64,7 @@ def _settings(**overrides: Any) -> Settings:
         "app_writer_password": WRITER,
         "mcp_reader_password": READER,
         "ingest_writer_password": INGEST,
+        "dbt_transformer_password": DBT,
         "jwt_secret_key": JWT,
         "seed_superadmin_email": "admin@example.com",
         "seed_superadmin_password": ADMIN,
@@ -241,6 +245,173 @@ def test_validator_rejects_coingecko_variables_for_yahoo() -> None:
     env = {**spec.create["environment"], "COINGECKO_API_KEY": VENDOR}
     with pytest.raises(LaunchSpecError):
         validate_launch_spec(_mutate(spec, environment=env), SETTINGS, PROJECT, NETWORKS, job_id)
+
+
+def _validate(spec: LaunchSpec, job_id: UUID) -> None:
+    validate_launch_spec(spec, SETTINGS, PROJECT, NETWORKS, job_id)
+
+
+def test_ingestion_workers_never_get_the_dbt_password() -> None:
+    job_id = uuid4()
+    for source in SourceName:
+        spec = _spec(job_id, source)
+        assert DBT not in spec.create["environment"].values()
+        env = {**spec.create["environment"], "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": DBT}
+        with pytest.raises(LaunchSpecError):
+            _validate(_mutate(spec, environment=env), job_id)
+        # Smuggled under an allowed name: still refused.
+        env = {**spec.create["environment"], "HOME": DBT}
+        with pytest.raises(LaunchSpecError):
+            _validate(_mutate(spec, environment=env), job_id)
+
+
+# --- dbt workers (IP-0004) ------------------------------------------------------
+
+
+def _dbt_spec(job_id: UUID, settings=SETTINGS) -> LaunchSpec:
+    return build_dbt_launch_spec(settings, PROJECT, NETWORKS, job_id)
+
+
+def _validate_dbt(spec: LaunchSpec, job_id: UUID, settings=SETTINGS) -> None:
+    validate_launch_spec(spec, settings, PROJECT, NETWORKS, job_id, job_type="dbt")
+
+
+def test_dbt_spec_is_data_only_with_its_own_credential() -> None:
+    job_id = uuid4()
+    spec = _dbt_spec(job_id)
+    _validate_dbt(spec, job_id)
+    create = spec.create
+    assert spec.connect == ()  # never egress (D18)
+    assert create["network"] == NETWORKS.data
+    assert create["command"] == ["python", "-m", "src.worker", "dbt"]
+    assert create["labels"]["heron.job_type"] == "dbt"
+    assert create["environment"] == {
+        "DB_HOST": "db",
+        "DB_PORT": "5432",
+        "DB_NAME": "heron",
+        "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": DBT,
+        "HERON_JOB_RUN_ID": str(job_id),
+        "DBT_PROFILES_DIR": "/app",
+        "DBT_TARGET_PATH": "/tmp/dbt/target",  # noqa: S108 - the worker's tmpfs
+        "DBT_LOG_PATH": "/tmp/dbt/logs",  # noqa: S108
+        "HOME": "/tmp",  # noqa: S108
+    }
+    # Same hardening as an ingestion worker.
+    for key in ("user", "cap_drop", "security_opt", "read_only", "tmpfs", "mem_limit"):
+        assert create[key] == _spec(job_id).create[key]
+
+
+@pytest.mark.parametrize(
+    ("name", "env_change", "connect"),
+    [
+        ("egress", {}, ("heron-test_egress",)),
+        ("ingestion password", {"INGEST_WRITER_PASSWORD": INGEST}, None),
+        ("vendor key", {"COINGECKO_API_KEY": VENDOR}, None),
+        ("vendor key under an allowed name", {"HOME": VENDOR}, None),
+        ("ingestion password as dbt's", {"DBT_ENV_SECRET_TRANSFORMER_PASSWORD": INGEST}, None),
+        ("debug", {"DBT_DEBUG": "true"}, None),
+        ("target path", {"DBT_TARGET_PATH": "/app/target"}, None),
+        ("missing password", {"DBT_ENV_SECRET_TRANSFORMER_PASSWORD": ...}, None),
+    ],
+)
+def test_dbt_validator_refuses_ingestion_access(name, env_change, connect) -> None:
+    job_id = uuid4()
+    spec = _dbt_spec(job_id)
+    env = {**spec.create["environment"]}
+    for key, value in env_change.items():
+        if value is ...:
+            env.pop(key)
+        else:
+            env[key] = value
+    spec = _mutate(spec, environment=env)
+    if connect is not None:
+        spec = replace(spec, connect=connect)
+    with pytest.raises(LaunchSpecError) as info:
+        _validate_dbt(spec, job_id)
+    for secret in (INGEST, VENDOR, DBT):
+        assert secret not in str(info.value)
+
+
+def test_specs_are_checked_against_their_own_job_type() -> None:
+    job_id = uuid4()
+    with pytest.raises(LaunchSpecError):  # a dbt spec is not an ingestion spec
+        validate_launch_spec(_dbt_spec(job_id), SETTINGS, PROJECT, NETWORKS, job_id)
+    with pytest.raises(LaunchSpecError):  # nor the other way round
+        _validate_dbt(_spec(job_id), job_id)
+    with pytest.raises(LaunchSpecError):
+        validate_launch_spec(_spec(job_id), SETTINGS, PROJECT, NETWORKS, job_id, job_type="x")
+
+
+def test_dbt_spec_keeps_the_dev_workspace_mount() -> None:
+    job_id = uuid4()
+    dev = _settings(dev_workspace_path="/Users/dev/heron-dwh/backend")
+    spec = _dbt_spec(job_id, settings=dev)
+    assert spec.create["volumes"] == {
+        "/Users/dev/heron-dwh/backend": {"bind": "/app", "mode": "ro"}
+    }
+    _validate_dbt(spec, job_id, settings=dev)
+
+
+def _dbt_line(job_id: UUID, **changes: Any) -> str:
+    body = {
+        "heron_result": 1,
+        "status": "failed",
+        "job_run_id": str(job_id),
+        "error": "dbt_failed",
+        "build": {
+            "counts": {"success": 3, "error": 1, "skipped": 2},
+            "nodes": 6,
+            "elapsed_seconds": 4.25,
+            "failed": ["model.heron.fct_daily_ohlcv"],
+            "failed_total": 1,
+            "message": f"password={DBT}",
+        },
+        "logs": "select * from raw.x",
+    }
+    for key, value in changes.items():
+        if key.startswith("build_"):
+            body["build"][key.removeprefix("build_")] = value
+        else:
+            body[key] = value
+    return json.dumps(body)
+
+
+def test_dbt_result_keeps_only_the_contract() -> None:
+    job_id = uuid4()
+    parsed = parse_dbt_result(_dbt_line(job_id), job_id)
+    assert parsed == {
+        "status": "failed",
+        "error": "dbt_failed",
+        "build": {
+            "counts": {"error": 1, "skipped": 2, "success": 3},
+            "nodes": 6,
+            "elapsed_seconds": 4.25,
+            "failed": ["model.heron.fct_daily_ohlcv"],
+            "failed_total": 1,
+        },
+    }
+    assert DBT not in json.dumps(parsed)
+    no_build = parse_dbt_result(_dbt_line(job_id, build=None), job_id)
+    assert no_build == {"status": "failed", "error": "dbt_failed", "build": None}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"job_run_id": str(UUID(int=7))},
+        {"status": "maybe"},
+        {"status": "success", "build": None},
+        {"build_counts": {"success": -1}},
+        {"build_counts": {"message text": 1}},
+        {"build_failed": [f"model.heron.x password={DBT}"]},
+        {"build_failed": [f"model.heron.m{n}" for n in range(51)]},
+        {"build_elapsed_seconds": "fast"},
+        {"error": "Has Spaces"},
+    ],
+)
+def test_invalid_dbt_results_are_refused(changes) -> None:
+    job_id = uuid4()
+    assert parse_dbt_result(_dbt_line(job_id, **changes), job_id) is None
 
 
 # --- Log capture and the result line -----------------------------------------------
