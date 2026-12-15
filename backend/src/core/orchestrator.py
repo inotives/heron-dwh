@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import re
 import threading
 from collections.abc import Callable
@@ -366,6 +367,14 @@ def validate_launch_spec(
     env = create["environment"]
     _require(isinstance(env, dict), "environment not allowed")
     _require(all(isinstance(v, str) for v in env.values()), "environment not allowed")
+    for name, value in (
+        ("DB_HOST", settings.db_host),
+        ("DB_PORT", str(settings.db_port)),
+        ("DB_NAME", settings.db_name),
+        ("HOME", "/tmp"),  # noqa: S108 - the worker's tmpfs
+        ("XDG_CACHE_HOME", "/tmp"),  # noqa: S108
+    ):
+        _require(env.get(name, value) == value, "environment not allowed")
     if dbt:
         # Exactly the dbt list: no ingestion password, no vendor key (D17).
         _require(set(env) == WORKER_ENV_DBT, "environment not allowed")
@@ -381,8 +390,9 @@ def validate_launch_spec(
             "environment not allowed",
         )
         return
+    keep = "coingecko" if env.get("HERON_SOURCE") == SourceName.COINGECKO.value else "ingest"
     _require(
-        not set(env.values()) & _other_secrets(settings, keep="ingest"),
+        not set(env.values()) & _other_secrets(settings, keep=keep),
         "environment not allowed",
     )
     allowed_env = WORKER_ENV_BASE
@@ -396,12 +406,15 @@ def validate_launch_spec(
 
 
 def _other_secrets(settings: Settings, keep: str) -> set[str]:
-    """Every secret the backend holds except the worker's own credentials."""
+    """Every secret the backend holds except the worker's own credentials.
+
+    ``keep``: ``ingest`` (any ingestion worker), ``coingecko`` (adds the vendor
+    key) or ``dbt``.
+    """
+    ingest = settings.ingest_writer_password.get_secret_value()
     own = {
-        "ingest": {
-            settings.ingest_writer_password.get_secret_value(),
-            settings.coingecko_api_key.get_secret_value(),
-        },
+        "ingest": {ingest},
+        "coingecko": {ingest, settings.coingecko_api_key.get_secret_value()},
         "dbt": {settings.dbt_transformer_password.get_secret_value()},
     }[keep]
     return {value for value in _secret_values(settings) if value} - own
@@ -575,11 +588,15 @@ def parse_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str
 _DBT_COUNT_KEYS: Final = frozenset(
     {"success", "error", "fail", "warn", "pass", "skipped", "runtime error", "other"}
 )
-_UNIQUE_ID: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,255}")
+# A dbt unique_id: resource type, package, dotted name (same rule as src.worker).
+_UNIQUE_ID: Final = re.compile(
+    r"(?:model|test|seed|snapshot|source|unit_test|operation|analysis|exposure|metric"
+    r"|semantic_model|saved_query)\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_.\-]{1,255}"
+)
 MAX_DBT_FAILED_IDS: Final = 50
 
 
-def parse_dbt_result(line: str | None, job_id: UUID) -> dict[str, Any] | None:
+def parse_dbt_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str, Any] | None:
     """A dbt worker's result as a fixed-shape dict, or None if the line is invalid.
 
     Only counts, the elapsed time and failed node ids (unique_id shape, at most
@@ -608,9 +625,14 @@ def parse_dbt_result(line: str | None, job_id: UUID) -> dict[str, Any] | None:
                 return None
             if not all(isinstance(i, str) and _UNIQUE_ID.fullmatch(i) for i in failed):
                 return None
+            # Defense in depth: an id that holds a known secret is dropped.
+            failed = [i for i in failed if redactor.redact(i) == i]
             elapsed = build.get("elapsed_seconds")
             if elapsed is not None and (
-                isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed < 0
+                isinstance(elapsed, bool)
+                or not isinstance(elapsed, (int, float))
+                or not math.isfinite(elapsed)
+                or elapsed < 0
             ):
                 return None
             clean_build = {

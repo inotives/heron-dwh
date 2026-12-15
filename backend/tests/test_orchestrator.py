@@ -352,6 +352,9 @@ def test_dbt_spec_keeps_the_dev_workspace_mount() -> None:
     _validate_dbt(spec, job_id, settings=dev)
 
 
+DBT_REDACTOR = Redactor([INGEST, VENDOR, DBT])
+
+
 def _dbt_line(job_id: UUID, **changes: Any) -> str:
     body = {
         "heron_result": 1,
@@ -378,7 +381,7 @@ def _dbt_line(job_id: UUID, **changes: Any) -> str:
 
 def test_dbt_result_keeps_only_the_contract() -> None:
     job_id = uuid4()
-    parsed = parse_dbt_result(_dbt_line(job_id), job_id)
+    parsed = parse_dbt_result(_dbt_line(job_id), job_id, DBT_REDACTOR)
     assert parsed == {
         "status": "failed",
         "error": "dbt_failed",
@@ -391,7 +394,7 @@ def test_dbt_result_keeps_only_the_contract() -> None:
         },
     }
     assert DBT not in json.dumps(parsed)
-    no_build = parse_dbt_result(_dbt_line(job_id, build=None), job_id)
+    no_build = parse_dbt_result(_dbt_line(job_id, build=None), job_id, DBT_REDACTOR)
     assert no_build == {"status": "failed", "error": "dbt_failed", "build": None}
 
 
@@ -406,12 +409,60 @@ def test_dbt_result_keeps_only_the_contract() -> None:
         {"build_failed": [f"model.heron.x password={DBT}"]},
         {"build_failed": [f"model.heron.m{n}" for n in range(51)]},
         {"build_elapsed_seconds": "fast"},
+        {"build_failed": ["fct_daily_ohlcv"]},  # no resource type and package
+        {"build_failed": ["macro.heron.x"]},  # not a buildable resource type
         {"error": "Has Spaces"},
     ],
 )
 def test_invalid_dbt_results_are_refused(changes) -> None:
     job_id = uuid4()
-    assert parse_dbt_result(_dbt_line(job_id, **changes), job_id) is None
+    assert parse_dbt_result(_dbt_line(job_id, **changes), job_id, DBT_REDACTOR) is None
+
+
+def test_dbt_result_refuses_infinite_elapsed_time() -> None:
+    job_id = uuid4()
+    line = _dbt_line(job_id).replace('"elapsed_seconds": 4.25', '"elapsed_seconds": 1e999')
+    assert "1e999" in line
+    assert parse_dbt_result(line, job_id, DBT_REDACTOR) is None
+
+
+def test_dbt_result_drops_failed_ids_holding_a_secret() -> None:
+    job_id = uuid4()
+    leaked = f"model.heron.{DBT}"
+    line = _dbt_line(job_id, build_failed=["model.heron.ok", leaked], build_failed_total=2)
+    parsed = parse_dbt_result(line, job_id, DBT_REDACTOR)
+    assert parsed["build"]["failed"] == ["model.heron.ok"]
+    assert parsed["build"]["failed_total"] == 2
+    assert DBT not in json.dumps(parsed)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"HOME": "/app"},
+        {"XDG_CACHE_HOME": "/app"},
+        {"DB_HOST": "elsewhere"},
+        {"DB_NAME": "postgres"},
+    ],
+)
+def test_validator_pins_fixed_environment_values(change) -> None:
+    job_id = uuid4()
+    for spec, job_type in ((_spec(job_id), "ingest"), (_dbt_spec(job_id), "dbt")):
+        if set(change) - set(spec.create["environment"]):
+            continue  # XDG_CACHE_HOME is not in a dbt environment
+        env = {**spec.create["environment"], **change}
+        with pytest.raises(LaunchSpecError):
+            validate_launch_spec(
+                _mutate(spec, environment=env), SETTINGS, PROJECT, NETWORKS, job_id, job_type
+            )
+
+
+def test_vendor_key_is_refused_in_a_yahoo_environment_under_any_name() -> None:
+    job_id = uuid4()
+    spec = _spec(job_id, SourceName.YAHOO_FINANCE)
+    env = {**spec.create["environment"], "HERON_LOOKBACK_DAYS": VENDOR}
+    with pytest.raises(LaunchSpecError):
+        _validate(_mutate(spec, environment=env), job_id)
 
 
 # --- Log capture and the result line -----------------------------------------------

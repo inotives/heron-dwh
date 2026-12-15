@@ -659,3 +659,11 @@ def test_dbt_runner_crash_is_a_fixed_code(dbt_env, monkeypatch, caplog) -> None:
     code, result = _run_dbt_main(monkeypatch, runner)
     assert (code, result["error"]) == (1, "unexpected_error")
     assert DBT_PASSWORD not in caplog.text
+
+
+def test_dbt_infinite_elapsed_time_is_dropped(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    nodes = [_node("model.heron.a", "success")]
+    code, result = _run_dbt_main(monkeypatch, FakeDbt(target, 0, nodes, elapsed=float("inf")))
+    assert code == 0
+    assert result["build"]["elapsed_seconds"] is None

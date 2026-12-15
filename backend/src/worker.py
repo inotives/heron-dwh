@@ -34,6 +34,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -398,7 +399,10 @@ DBT_STATUSES: Final = frozenset(
 )
 FAILED_STATUSES: Final = frozenset({"error", "fail", "runtime error"})
 # A dbt unique_id: resource type, package and dotted names. Never message text.
-UNIQUE_ID: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,255}")
+UNIQUE_ID: Final = re.compile(
+    r"(?:model|test|seed|snapshot|source|unit_test|operation|analysis|exposure|metric"
+    r"|semantic_model|saved_query)\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_.\-]{1,255}"
+)
 
 
 class DbtSettings(BaseSettings):
@@ -473,7 +477,11 @@ def summarize_run_results(path: Path) -> dict[str, Any] | None:
             ):
                 failed.append(unique_id)
     elapsed = body.get("elapsed_time")
-    if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed != elapsed:
+    if (
+        isinstance(elapsed, bool)
+        or not isinstance(elapsed, (int, float))
+        or not math.isfinite(elapsed)
+    ):
         elapsed = None
     return {
         "counts": dict(sorted(counts.items())),
