@@ -18,7 +18,8 @@ ends ``success`` with 0 rows.
 
 Output contract: logs go to stderr, and only from the project's own loggers.
 The last stdout line is the result, one JSON object with ``"heron_result": 1``;
-anything a library prints to stdout during the run is discarded. Exit code 0
+Python-level prints to stdout during the run are discarded (native code
+writing to fd 1 is not; none does today). Exit code 0
 means success, 1 failure.
 Nothing the worker prints holds a credential, a URL with a key, a DSN, or
 vendor or driver error text: only fixed codes and exception type names.
@@ -328,8 +329,8 @@ def main(
         print(result.to_json(), file=out)
         return 1
     try:
-        # Only the result line may reach stdout: anything a library prints
-        # during the run is discarded.
+        # Only the result line may reach stdout: Python-level prints during
+        # the run are discarded (native writes to fd 1 are not; none do today).
         with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
             result = asyncio.run(_main_ingest(settings, source_factory))
     except Exception as exc:
