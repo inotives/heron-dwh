@@ -228,7 +228,7 @@ Rules: an optional pair is skipped when both values are empty and refused when o
    * Spawns containers with `auto_remove=False` and labels `heron.managed=true`, `heron.job_run_id=<uuid>`, `heron.job_type=ingest|dbt`, `heron.compose_project=<project>`; it touches only containers and networks of its own Compose project (D33).
    * In dev, attaches bind-mounts when `DEV_WORKSPACE_PATH` is set; in prod/CI, runs strictly from the baked image.
 2. **Log Streaming & Cleanup:**
-   * Async orchestrator task follows the container logs (`/containers/{id}/logs?follow=1`, D34) and streams `stdout`/`stderr` into `audit.job_logs` (`id BIGSERIAL`, `job_run_id FK`, `seq`, `stream stdout|stderr`, `ts`, `line`; index on `(job_run_id, seq)`), records exit code in `audit.job_runs`, parses dbt `target/run_results.json` summary into `audit.job_runs.metadata` for dbt jobs, and always removes the container in a `finally:` block.
+   * Async orchestrator task follows the container logs (`/containers/{id}/logs?follow=1`, D34) and streams `stdout`/`stderr` into `audit.job_logs` (`id BIGSERIAL`, `job_run_id FK`, `seq`, `stream stdout|stderr`, `ts`, `line`; index on `(job_run_id, seq)`), records exit code in `audit.job_runs`, parses dbt `target/run_results.json` summary into `audit.job_runs.metadata` for dbt jobs, and removes the container in a `finally:` block once the final status is stored (if that write fails, the exited container is kept for reconciliation, D34).
    * Before writing a log line, the orchestrator redacts every known secret value (role passwords, JWT secret, vendor API keys) and masks `Authorization`/token patterns (D15). Workers receive only the credentials their job type needs (`ingest_writer` + vendor key for ingestion, `dbt_transformer` for dbt), never the backend's full environment.
    * Log retention is configurable (`JOB_LOG_RETENTION_DAYS`); a scheduled cleanup prunes old `audit.job_logs` rows while keeping `audit.job_runs` history.
 3. **Orphan Recovery:**
@@ -369,7 +369,7 @@ heron-dwh/
   4. `BaseSource` contract (`fetch()`, `validate()`, `load_raw()`), `SourceRegistry`, and `coingecko` + `yahoo_finance` (`yfinance`, best-effort with rate limiting and retry/backoff, D13) connectors reading active mappings from `config.*` and writing `raw.*` as `ingest_writer` (D17).
   5. `orchestrator.py` + `worker.py` entrypoint:
      * Spawns labeled containers via `docker-proxy` (`auto_remove=False`) from the fixed launch template (D11).
-     * Streams stdout/stderr into `audit.job_logs` and removes containers in `finally:`.
+     * Streams stdout/stderr into `audit.job_logs` and removes containers in `finally:` once the final status is stored (D34).
      * Startup orphan reconciliation + coordinator advisory lock + `APScheduler` + `DEV_WORKSPACE_PATH` dev bind-mount support.
   6. Trigger & job telemetry endpoints (`POST /api/v1/sources/{source}/trigger`, `GET /api/v1/jobs`, `GET /api/v1/jobs/{id}`, `GET /api/v1/jobs/{id}/logs?after_seq=`) restricted to `data_engineer`+, and a `docker` entry in `GET /api/v1/health/details` (D35). Details in D29–D37.
 * **Exit Criteria:**

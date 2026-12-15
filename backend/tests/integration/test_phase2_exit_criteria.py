@@ -39,6 +39,7 @@ pytestmark = pytest.mark.integration
 
 FINAL = {"SUCCESS", "FAILED"}
 SEEN: list[str] = []  # every API response body, for the secret search
+ISSUED: list[str] = []  # every login JWT issued here, also searched for
 
 
 @dataclass
@@ -72,6 +73,7 @@ class Live:
                 )
             assert response.status_code == 200
             self.tokens[role] = response.json()["access_token"]
+            ISSUED.append(self.tokens[role])
         return self.tokens[role]
 
     def trigger(self, source: str = "coingecko", **body) -> httpx.Response:
@@ -262,7 +264,9 @@ def test_live_worker_is_hardened_and_overlap_gets_409(live: Live, stack: Compose
         assert host["Privileged"] is False
         assert host["ReadonlyRootfs"] is True
         assert set(host["Tmpfs"]) == {"/tmp"}  # noqa: S108 - container path
-        assert not host.get("Binds") and not info.get("Mounts", [])[1:]
+        assert not host.get("Binds") and not host.get("Mounts")
+        assert [mount["Type"] for mount in info.get("Mounts", [])] == []
+        assert host["MemorySwap"] == 512 * 1024 * 1024
         assert (host["Memory"], host["NanoCpus"], host["PidsLimit"]) == (
             512 * 1024 * 1024,
             1_000_000_000,
@@ -279,12 +283,14 @@ def test_live_worker_is_hardened_and_overlap_gets_409(live: Live, stack: Compose
             "heron.job_type": "ingest",
             "heron.compose_project": stack.project,
         }
-        image_env = {
-            item.split("=", 1)[0]
-            for item in json.loads(_docker("image", "inspect", config["Image"]))[0]["Config"]["Env"]
-        }
-        env = dict(item.split("=", 1) for item in config["Env"])
-        assert set(env) - image_env <= WORKER_ENV_BASE | WORKER_ENV_COINGECKO
+        image_env = set(
+            json.loads(_docker("image", "inspect", config["Image"]))[0]["Config"]["Env"]
+        )
+        # Every entry is either the image's own (name and value unchanged) or
+        # on the planned list: no image variable is overridden.
+        added = [item for item in config["Env"] if item not in image_env]
+        env = dict(item.split("=", 1) for item in added)
+        assert set(env) <= WORKER_ENV_BASE | WORKER_ENV_COINGECKO
         others = set(stack.secret_values) - {
             stack.passwords["ingest_writer"],
             stack.coingecko_api_key,
@@ -395,11 +401,11 @@ def test_no_secret_anywhere(live: Live, stack: ComposeStack) -> None:
         "api responses": "\n".join(SEEN),
         "backend logs": backend_logs.stdout + backend_logs.stderr,
     }
-    assert job_logs and SEEN
+    assert job_logs and SEEN and ISSUED
     leaks = [
         (place, index)
         for place, text in places.items()
-        for index, secret in enumerate(stack.secret_values)
+        for index, secret in enumerate([*stack.secret_values, *ISSUED])
         if secret in text
     ]
     assert leaks == []  # (place, secret index): never the value

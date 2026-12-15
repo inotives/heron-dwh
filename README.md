@@ -186,7 +186,7 @@ Variables (see `.env.example`):
 - `INGEST_WRITER_PASSWORD`: required. The backend only passes it to workers.
 - `COINGECKO_API_KEY`: optional CoinGecko Demo key. Leave it empty to run keyless; requests are then paced more slowly.
 - `INGEST_LOOKBACK_DAYS` (default 30), `JOB_TIMEOUT_SECONDS` (default 900), `JOB_LOG_RETENTION_DAYS` (default 30).
-- `INGEST_SCHEDULE_ENABLED` (default `false`), `INGEST_SCHEDULE_COINGECKO` and `INGEST_SCHEDULE_YAHOO_FINANCE`: daily UTC crons. **The scheduler is off by default**, so a dev stack never calls the vendors unless you turn it on. The daily job-log prune runs either way.
+- `INGEST_SCHEDULE_ENABLED` (default `false`), `INGEST_SCHEDULE_COINGECKO` and `INGEST_SCHEDULE_YAHOO_FINANCE`: daily UTC crons. **The ingestion crons are off by default**, so a dev stack never calls the vendors unless you turn them on. The scheduler still runs the daily job-log prune.
 - `WORKER_IMAGE_NAME` (default `heron-backend:latest`) and `DEV_WORKSPACE_PATH` (dev only: the absolute path to `backend/`, mounted read-only into workers so code edits apply without a rebuild).
 
 Assets and vendor mappings live in `config.*`, seeded with `BTC`, `ETH`, `AAPL` and `SPY`. `data_engineer` and `super_admin` manage them with `GET`/`POST /api/v1/assets`, `PATCH /api/v1/assets/<id>`, `POST /api/v1/assets/<id>/mappings` and `PATCH /api/v1/mappings/<id>`. There is no delete: set `is_active` to `false`.
