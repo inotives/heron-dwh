@@ -66,7 +66,11 @@ def test_only_backend_holds_the_seed_passwords(stack, environments) -> None:
 
 def test_dbt_holds_only_dbt_transformer_password(stack, environments) -> None:
     env = environments["dbt"]
-    assert sorted(key for key in env if key.endswith("_PASSWORD")) == ["DBT_TRANSFORMER_PASSWORD"]
+    # profiles.yml reads the DBT_ENV_SECRET_ name, which dbt scrubs from logs.
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == [
+        "DBT_ENV_SECRET_TRANSFORMER_PASSWORD"
+    ]
+    assert env["DBT_ENV_SECRET_TRANSFORMER_PASSWORD"] == stack.passwords["dbt_transformer"]
     others = {pw for role, pw in stack.passwords.items() if role != "dbt_transformer"}
     assert _names_holding(env, others | {stack.superuser_password}) == []
 

@@ -46,7 +46,7 @@ jobs:
           DB_HOST: localhost
           DB_PORT: "5432"
           DB_NAME: heron
-          DBT_TRANSFORMER_PASSWORD: test-secret-not-real
+          DBT_ENV_SECRET_TRANSFORMER_PASSWORD: test-secret-not-real
           DBT_PROFILES_DIR: .
           DBT_TARGET_PATH: ${{ runner.temp }}/dbt/target
           DBT_LOG_PATH: ${{ runner.temp }}/dbt/logs

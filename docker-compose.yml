@@ -187,7 +187,8 @@ services:
       DB_HOST: ${DB_HOST:-db}
       DB_PORT: ${DB_PORT:-5432}
       DB_NAME: ${DB_NAME:-heron}
-      DBT_TRANSFORMER_PASSWORD: ${DBT_TRANSFORMER_PASSWORD:?DBT_TRANSFORMER_PASSWORD is required}
+      # profiles.yml reads the DBT_ENV_SECRET_ name, which dbt scrubs from logs.
+      DBT_ENV_SECRET_TRANSFORMER_PASSWORD: ${DBT_TRANSFORMER_PASSWORD:?DBT_TRANSFORMER_PASSWORD is required}
       DBT_PROFILES_DIR: /app
       DBT_TARGET_PATH: /tmp/dbt/target
       DBT_LOG_PATH: /tmp/dbt/logs

@@ -2,10 +2,10 @@
 id: BL-0003
 title: Revisit how dbt assigns models to staging, intermediate and mart
 type: idea
-status: open
+status: promoted
 created_at: 2026-12-13T09:30:00Z
 source: T-0003 worker handoff (IP-0001)
-promoted_to: null
+promoted_to: IP-0004
 ---
 
 # BL-0003: Revisit how dbt assigns models to staging, intermediate and mart
@@ -23,7 +23,11 @@ dbt builds a model's fully qualified name without its model-path root, so `backe
 
 ## Discussion
 
-- None yet.
+- 2026-12-15: Promoted into IP-0004 (Phase 3). The human chose all three
+  parts: keep the folder-to-schema mapping, add a test that parses the dbt
+  manifest and checks every node's schema and forbids legacy `target_schema`,
+  and read the dbt password as `DBT_ENV_SECRET_TRANSFORMER_PASSWORD` so dbt
+  scrubs it from its logs.
 
 ## Open questions
 
