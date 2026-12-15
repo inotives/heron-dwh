@@ -179,7 +179,7 @@ The response is an `initialize` result; the `mcp-session-id` response header nam
 
 ### Ingestion jobs
 
-Ingestion runs in short-lived worker containers. The backend starts them through `docker-proxy` from one fixed, hardened template, and they write vendor data to `raw.*` as `ingest_writer`. Each run fetches every active asset mapping of one source (`coingecko` or `yahoo_finance`) for a trailing window, and is all-or-nothing: if one asset fails, the run writes no rows.
+Ingestion runs in short-lived worker containers. The backend starts them through `docker-proxy` from one fixed, hardened template, and they write vendor data to `raw.*` as `ingest_writer`. A `yahoo_finance` run fetches daily OHLCV for every active Yahoo mapping over a trailing window. A `coingecko` run fetches two catalogues, the coin list (with platforms) and the asset platforms, and needs no mapping. Runs are all-or-nothing: if one request fails, the run writes no rows.
 
 Variables (see `.env.example`):
 
@@ -189,7 +189,7 @@ Variables (see `.env.example`):
 - `INGEST_SCHEDULE_ENABLED` (default `false`), `INGEST_SCHEDULE_COINGECKO` and `INGEST_SCHEDULE_YAHOO_FINANCE`: daily UTC crons. **The ingestion crons are off by default**, so a dev stack never calls the vendors unless you turn them on. The scheduler still runs the daily job-log prune.
 - `WORKER_IMAGE_NAME` (default `heron-backend:latest`) and `DEV_WORKSPACE_PATH` (dev only: the absolute path to `backend/`, mounted read-only into workers so code edits apply without a rebuild).
 
-Assets and vendor mappings live in `config.*`, seeded with `BTC`, `ETH`, `AAPL` and `SPY`. `data_engineer` and `super_admin` manage them with `GET`/`POST /api/v1/assets`, `PATCH /api/v1/assets/<id>`, `POST /api/v1/assets/<id>/mappings` and `PATCH /api/v1/mappings/<id>`. There is no delete: set `is_active` to `false`.
+Assets and vendor mappings live in `config.*`, seeded with `BTC`, `ETH`, `AAPL` and `SPY`. To load your own list, see [Import tracked assets](#import-tracked-assets). `data_engineer` and `super_admin` manage them with `GET`/`POST /api/v1/assets`, `PATCH /api/v1/assets/<id>`, `POST /api/v1/assets/<id>/mappings` and `PATCH /api/v1/mappings/<id>`. There is no delete: set `is_active` to `false`.
 
 Trigger a run and read its logs as a `data_engineer` or `super_admin` (a login JWT or a PAT):
 
@@ -202,17 +202,46 @@ curl -s "http://127.0.0.1:8000/api/v1/jobs/$JOB/logs?after_seq=0" -H "Authorizat
 curl -s "http://127.0.0.1:8000/api/v1/jobs?source=coingecko&limit=10" -H "Authorization: Bearer $PAT"
 ```
 
-The body is optional (`days` 1–365; the default is `INGEST_LOOKBACK_DAYS`). A job goes `PENDING` → `RUNNING` → `SUCCESS` or `FAILED`; a failed job has a `failure_reason` (`worker_failed`, `invalid_result`, `timeout`, `launch_failed` or `orchestrator_restarted_or_container_lost`), and `result` holds per-asset counts and error codes. Log lines are redacted before they are stored. Page through them with `next_after_seq`.
+The body is optional (`days` 1–365; the default is `INGEST_LOOKBACK_DAYS`). A job goes `PENDING` → `RUNNING` → `SUCCESS` or `FAILED`; a failed job has a `failure_reason` (`worker_failed`, `invalid_result`, `timeout`, `launch_failed` or `orchestrator_restarted_or_container_lost`), and `result` holds per-asset (Yahoo) or per-catalogue (CoinGecko) counts and error codes. Log lines are redacted before they are stored. Page through them with `next_after_seq`.
 
-A trigger gets `409` when the source already has an active job or has no active mapping, and `503` while Docker is unavailable. `GET /api/v1/health/details` shows a `docker` entry. After a backend restart, running workers are picked up again and finished ones get their real outcome. Worker containers are removed when their job ends: `docker ps -a --filter label=heron.managed=true` should be empty when no job runs.
+A trigger gets `409` when the source already has an active job, or for `yahoo_finance` when it has no active mapping, and `503` while Docker is unavailable. `GET /api/v1/health/details` shows a `docker` entry. After a backend restart, running workers are picked up again and finished ones get their real outcome. Worker containers are removed when their job ends: `docker ps -a --filter label=heron.managed=true` should be empty when no job runs.
 
 Yahoo Finance is best-effort (D13): it uses `yfinance`, which has no official API and can break or be throttled.
 
+### Import tracked assets
+
+Until the UI import exists, load the tracked assets and their Yahoo tickers from two CSV files in one host folder. Set `TRACKED_ASSETS_DIR` in `.env` to that folder's absolute path, then run:
+
+```sh
+docker compose --profile tools run --rm import-assets
+```
+
+- `tracked-assets.csv` (required): `id,symbol,name,category`. Each row adds or updates the asset with that symbol. `category` is `crypto`, `stock` (stored as `equity`) or `commodity`; the CSV `id` is kept in `metadata.csv_id`.
+- `yahoo-finance-params.csv` (optional): `symbol,ticker,is_active`. Each row sets the asset's `yahoo_finance` ticker. An asset without a row is not fetched from Yahoo.
+
+The import checks both files first and writes nothing if any row is invalid; it prints the line number and the reason. It never deactivates or deletes rows that are missing from the files. To fix a ticker Yahoo rejects, change it or set `is_active` to `false`, then import again: one bad ticker fails the whole Yahoo run. The service mounts the folder read-only and connects as `app_writer`.
+
 ### dbt
+
+Every successful ingestion run queues a full `dbt build` in a short-lived dbt worker container. The worker runs as `dbt_transformer` on the `data` network only and fills `staging`, `intermediate` and `mart`. One build runs at a time; requests that arrive while a build is queued join it, so several loads cause one refresh. Queue a build by hand as a `data_engineer` or `super_admin`:
+
+```sh
+curl -s -X POST http://127.0.0.1:8000/api/v1/dbt/trigger -H "Authorization: Bearer $PAT"
+curl -s "http://127.0.0.1:8000/api/v1/jobs?job_type=dbt&limit=5" -H "Authorization: Bearer $PAT"
+```
+
+The trigger answers `202` with the queued dbt job, or `503` while Docker is unavailable. A dbt job's `result.build` holds the counts per status and the ids of failed nodes; any model error or failing test ends it `FAILED`. The backend needs `DBT_TRANSFORMER_PASSWORD` in `.env` only to hand it to dbt workers.
+
+The marts readable by `mcp_reader` are `mart.dim_assets`, `mart.dim_coingecko_coins`, `mart.dim_coingecko_asset_platforms` and `mart.fct_daily_ohlcv` (one row per asset and completed UTC day).
+
+Run dbt by hand with the tools service:
 
 ```sh
 docker compose --profile tools run --rm dbt dbt debug
+docker compose --profile tools run --rm dbt dbt build
 ```
+
+To run dbt from `backend/` on the host instead, publish the database port (see below) and set `DB_HOST=127.0.0.1`, `DB_PORT=5432`, `DB_NAME` and `DBT_ENV_SECRET_TRANSFORMER_PASSWORD` (the value of `DBT_TRANSFORMER_PASSWORD`) in your shell. `profiles.yml` reads the `DBT_ENV_SECRET_` name so dbt scrubs the password from its logs.
 
 The `dbt` tools service runs as `dbt_transformer` on the `data` network only. `migrate` and `dbt` reuse the `heron-backend:latest` image and never pull it. Build it first (`docker compose build backend`, or `up --build`) before a standalone `docker compose run --rm migrate` or `docker compose --profile tools run --rm dbt ...`.
 
