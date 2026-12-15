@@ -304,7 +304,7 @@ heron-dwh/
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | Monorepo Scaffolding & Infrastructure Baseline | `Completed` | Docker Compose, Postgres RBAC, `uv`, `dbt`, Next.js shell | Accepted 2026-12-13 (PR #2) |
 | **Phase 1** | Core Auth, Extensible Identity & Application RBAC | `Completed` | Bearer auth, `users`/`auth_accounts`, 3 roles, seed users, `/mcp` auth | Accepted 2026-12-14 (IP-0002, PR #11) |
-| **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Not Started` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | — |
+| **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Completed` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | Accepted 2026-12-15 (IP-0003, PR #18) |
 | **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Not Started` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | — |
 | **Phase 4** | Unified Domain REST API & FastMCP Agent Server | `Not Started` | `mcp_reader` repos, domain REST endpoints, FastMCP tools | — |
 | **Phase 5** | Frontend UI, D3.js Charts, Admin Consoles & CI/CD | `Not Started` | OpenAPI types, D3 charts, Engineering & User Admin UIs, GitHub Actions | — |
@@ -376,6 +376,7 @@ heron-dwh/
   * `data_engineer` triggers CoinGecko or Yahoo ingestion $\rightarrow$ ephemeral container starts via `docker-proxy`, pulls active DB-mapped assets, appends into `raw.*`, persists logs in `audit.job_logs` (lifecycle in `audit.job_runs`), and self-cleans.
   * Simulated backend restart reconciles orphaned `RUNNING` jobs cleanly.
   * Unit tests prove the launch template rejects non-allowlisted images, privileged mode, extra mounts, and raw Docker kwargs; an inspected live worker shows dropped capabilities, non-root user, and resource limits.
+* **Completion note (2026-12-15):** Accepted by the human (IP-0003, PR #18). Every Exit Criterion was verified after the final change: the integration suite (683 tests, including `test_phase2_exit_criteria.py`) runs real workers through `docker-proxy` against a stub vendor in a disposable Compose project. It covers trigger to `raw.*` rows and container removal, a failing vendor, the three restart cases, a hardened live worker, and no secret in logs, results or responses. Unit tests (448, including the launch validator), ruff, `dbt parse`, eslint and `tsc --noEmit` pass; gitleaks finds no secrets in the history. The run against the real vendors is a manual check and was not run by the agent. Decisions D29–D37 were added during the phase. Follow-ups: BL-0012.
 
 ---
 
