@@ -324,3 +324,50 @@ async def test_load_raw_inserts_one_row_per_record() -> None:
     assert params[0]["batch_id"] == JOB_ID
     assert json.loads(params[0]["payload"]) == {"prices": [[1, 2.5]]}
     assert await FakeSource().load_raw(conn, JOB_ID, []) == 0
+
+
+# --- Output hygiene (T-0004 review) ------------------------------------------
+
+
+def test_only_project_loggers_reach_the_worker_output() -> None:
+    stream = io.StringIO()
+    handler = worker._configure_logging(stream)
+    try:
+        secret = "test-secret-not-real-vendor-text"
+        for name in ("yfinance", "curl_cffi", "httpx", "asyncpg", "sqlalchemy.pool", "peewee"):
+            logger = logging.getLogger(name)
+            logger.error("%s from %s", secret, name)
+            logger.critical("%s from %s", secret, name)
+            # Even a library that resets its own level is filtered at the handler.
+            logger.setLevel(logging.DEBUG)
+            logger.warning("%s from %s", secret, name)
+        logging.getLogger("some.other.library").error(secret)
+        logging.getLogger("src.sources.coingecko.connector").warning("own connector line")
+        logging.getLogger("heron.worker").info("own worker line")
+    finally:
+        logging.getLogger().removeHandler(handler)
+    output = stream.getvalue()
+    assert secret not in output
+    assert "own connector line" in output
+    assert "own worker line" in output
+
+
+def test_library_stdout_is_discarded(env, monkeypatch) -> None:
+    env()
+
+    class Chatty(FakeSource):
+        def fetch(self, asset, window):
+            print("library noise on stdout")
+            return super().fetch(asset, window)
+
+    code, lines = _run_main(monkeypatch, ["ingest"], FakeRepository([_target("BTC")]), Chatty())
+    assert code == 0
+    assert len(lines) == 1
+    assert json.loads(lines[0])["status"] == "success"
+
+
+def test_strip_nul_replaces_lone_surrogates() -> None:
+    cleaned, count = strip_nul({"a": "x\ud800y", "b": "ok"})
+    assert cleaned == {"a": "x\ufffdy", "b": "ok"}
+    assert count == 1
+    json.dumps(cleaned).encode("utf-8")

@@ -16,13 +16,16 @@ active asset first, stops at the first failure, and inserts all rows in one
 transaction only when every asset succeeded. A source with no active mappings
 ends ``success`` with 0 rows.
 
-Output contract: logs go to stderr. The last stdout line is the result, one
-JSON object with ``"heron_result": 1``. Exit code 0 means success, 1 failure.
+Output contract: logs go to stderr, and only from the project's own loggers.
+The last stdout line is the result, one JSON object with ``"heron_result": 1``;
+anything a library prints to stdout during the run is discarded. Exit code 0
+means success, 1 failure.
 Nothing the worker prints holds a credential, a URL with a key, a DSN, or
 vendor or driver error text: only fixed codes and exception type names.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -229,15 +232,47 @@ async def run_ingest(
     return result
 
 
-def _configure_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        stream=sys.stderr,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    # Never let HTTP or driver libraries log request detail (AGENTS.md).
-    for name in ("httpx", "httpcore", "asyncpg", "yfinance", "urllib3", "peewee"):
-        logging.getLogger(name).setLevel(logging.WARNING)
+# Only the project's own loggers reach the worker's output. Third-party
+# libraries (yfinance, curl_cffi, httpx, asyncpg, SQLAlchemy and others) can
+# log vendor or driver text, request URLs or tracebacks at WARNING and above,
+# and worker output is stored in audit.job_logs (AGENTS.md).
+OWN_LOGGER_PREFIXES: Final = ("heron.", "src.")
+QUIET_LOGGERS: Final = (
+    "httpx",
+    "httpcore",
+    "asyncpg",
+    "sqlalchemy",
+    "yfinance",
+    "curl_cffi",
+    "urllib3",
+    "peewee",
+    "asyncio",
+    "py.warnings",
+)
+
+
+class OwnLogsOnly(logging.Filter):
+    """Pass records from the project's own loggers only."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.name.startswith(OWN_LOGGER_PREFIXES)
+
+
+def _configure_logging(stream: TextIO | None = None) -> logging.Handler:
+    handler = logging.StreamHandler(stream or sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.addFilter(OwnLogsOnly())
+    handler.set_name("heron-worker")
+    root = logging.getLogger()
+    for existing in list(root.handlers):
+        if existing.get_name() == "heron-worker":
+            root.removeHandler(existing)
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    logging.captureWarnings(True)  # library warnings become py.warnings records
+    for name in QUIET_LOGGERS:  # defense in depth behind the filter
+        logging.getLogger(name).setLevel(logging.CRITICAL)
+    return handler
 
 
 def _prepare_yfinance_cache() -> None:
@@ -293,7 +328,10 @@ def main(
         print(result.to_json(), file=out)
         return 1
     try:
-        result = asyncio.run(_main_ingest(settings, source_factory))
+        # Only the result line may reach stdout: anything a library prints
+        # during the run is discarded.
+        with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
+            result = asyncio.run(_main_ingest(settings, source_factory))
     except Exception as exc:
         logger.error("worker failed (%s)", type(exc).__name__)
         result = IngestionResult(

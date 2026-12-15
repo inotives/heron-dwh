@@ -92,37 +92,54 @@ class CoinGeckoSource(BaseSource):
                 self._sleep(wait)
         self._last_request = self._clock()
 
-    def _get(self, path: str, params: dict) -> httpx.Response:
+    @staticmethod
+    def _read_capped(response: httpx.Response) -> bytes:
+        """Read the body, refusing more than MAX_RESPONSE_BYTES as it streams."""
+        chunks: list[bytes] = []
+        size = 0
+        for chunk in response.iter_bytes():
+            size += len(chunk)
+            if size > MAX_RESPONSE_BYTES:
+                raise SourceError(INVALID_RESPONSE)
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _request(self, path: str, params: dict) -> tuple[int, str, bytes]:
+        with self._client.stream("GET", path, params=params) as response:
+            body = self._read_capped(response) if response.status_code == 200 else b""
+            return response.status_code, response.headers.get("retry-after", ""), body
+
+    def _get(self, path: str, params: dict) -> bytes:
         last_code = VENDOR_UNAVAILABLE
         for attempt in range(ATTEMPTS):
             if attempt:
                 self._sleep(BACKOFF_SECONDS[attempt - 1])
             self._pace()
+            last_attempt = attempt == ATTEMPTS - 1
             try:
-                response = self._client.get(path, params=params)
+                status_code, retry_after, body = self._request(path, params)
             except httpx.HTTPError as exc:
                 logger.warning(
                     "coingecko request failed (%s), attempt %d", type(exc).__name__, attempt + 1
                 )
                 last_code = VENDOR_UNAVAILABLE
                 continue
-            if response.status_code == 429:
+            if status_code == 429:
                 last_code = RATE_LIMITED
-                retry_after = response.headers.get("retry-after", "")
-                if retry_after.isdigit():
+                if retry_after.isdigit() and not last_attempt:
                     self._sleep(min(float(retry_after), MAX_RETRY_AFTER_SECONDS))
                 logger.warning("coingecko rate limited, attempt %d", attempt + 1)
                 continue
-            if response.status_code >= 500:
+            if status_code >= 500:
                 last_code = VENDOR_UNAVAILABLE
-                logger.warning("coingecko HTTP %d, attempt %d", response.status_code, attempt + 1)
+                logger.warning("coingecko HTTP %d, attempt %d", status_code, attempt + 1)
                 continue
-            if response.status_code == 404:
+            if status_code == 404:
                 raise SourceError(NOT_FOUND)
-            if response.status_code != 200:
-                logger.warning("coingecko HTTP %d", response.status_code)
+            if status_code != 200:
+                logger.warning("coingecko HTTP %d", status_code)
                 raise SourceError(VENDOR_HTTP_ERROR)
-            return response
+            return body
         raise SourceError(last_code)
 
     def fetch(self, asset: AssetTarget, window: FetchWindow) -> RawRecord:
@@ -132,11 +149,9 @@ class CoinGeckoSource(BaseSource):
             "interval": "daily",
         }
         # external_id is validated on input; quoting keeps it one path segment.
-        response = self._get(f"/coins/{quote(asset.external_id, safe='')}/market_chart", params)
-        if len(response.content) > MAX_RESPONSE_BYTES:
-            raise SourceError(INVALID_RESPONSE)
+        body = self._get(f"/coins/{quote(asset.external_id, safe='')}/market_chart", params)
         try:
-            payload = parse_json_strict(response.content)
+            payload = parse_json_strict(body)
         except ValueError:
             raise SourceError(INVALID_RESPONSE) from None
         if not isinstance(payload, dict):

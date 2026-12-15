@@ -78,7 +78,7 @@ def test_fetch_converts_the_frame_to_json_rows() -> None:
     assert call["end"] == "2026-12-16"
     assert call["interval"] == "1d"
     assert call["auto_adjust"] is False
-    assert call["raise_errors"] is True
+    assert "raise_errors" not in call  # deprecated; the config flag is set instead
     rows = record.payload["rows"]
     assert rows[0] == {
         "date": "2026-12-11",
@@ -149,3 +149,17 @@ def test_validate_checks_the_shape(payload: dict, code: str) -> None:
     with pytest.raises(SourceError) as info:
         YahooFinanceSource().validate(bad)
     assert info.value.code == code
+
+
+def test_empty_results_after_retries_are_empty_response() -> None:
+    factory = Factory(*(FakeTicker(_frame(0)) for _ in range(3)))
+    with pytest.raises(SourceError) as info:
+        _source(factory).fetch(AAPL, WINDOW)
+    assert info.value.code == "empty_response"
+
+
+def test_a_changed_yfinance_api_is_not_retried() -> None:
+    factory = Factory(FakeTicker(TypeError("unexpected keyword")), FakeTicker(_frame()))
+    with pytest.raises(TypeError):
+        _source(factory).fetch(AAPL, WINDOW)
+    assert len(factory.symbols) == 1

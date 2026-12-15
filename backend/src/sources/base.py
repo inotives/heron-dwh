@@ -89,15 +89,28 @@ class RawRecord:
     nul_stripped: int = 0
 
 
-def strip_nul(value: Any) -> tuple[Any, int]:
-    """Remove NUL characters from every string, as ``jsonb`` refuses ``\\u0000``.
+def _clean_text(value: str) -> tuple[str, int]:
+    count = value.count("\x00")
+    if count:
+        value = value.replace("\x00", "")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # lone UTF-16 surrogates
+        fixed = "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value)
+        count += sum(1 for a, b in zip(value, fixed, strict=True) if a != b)
+        value = fixed
+    return value, count
 
-    Returns the cleaned value and how many NULs were removed, so the run can
-    report it instead of failing on one bad character.
+
+def strip_nul(value: Any) -> tuple[Any, int]:
+    """Clean every string for ``jsonb``: drop NUL, replace lone surrogates.
+
+    ``jsonb`` refuses ``\\u0000`` and unpaired surrogates. Returns the cleaned
+    value and how many characters changed, so the run reports it instead of
+    failing on one bad character.
     """
     if isinstance(value, str):
-        count = value.count("\x00")
-        return (value.replace("\x00", ""), count) if count else (value, 0)
+        return _clean_text(value)
     if isinstance(value, dict):
         total = 0
         cleaned = {}

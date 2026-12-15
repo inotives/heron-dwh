@@ -59,6 +59,9 @@ METADATA_KEYS: Final = (
 def _ticker(symbol: str):
     import yfinance  # imported lazily: heavy, and only ingestion workers need it
 
+    # Raise on errors instead of returning an empty frame (replaces the
+    # deprecated ``raise_errors`` argument).
+    yfinance.config.debug.hide_exceptions = False
     return yfinance.Ticker(symbol)
 
 
@@ -97,6 +100,7 @@ class YahooFinanceSource(BaseSource):
         self._last_request = self._clock()
 
     def _history(self, asset: AssetTarget, window: FetchWindow):
+        last_code = VENDOR_UNAVAILABLE
         for attempt in range(ATTEMPTS):
             if attempt:
                 self._sleep(BACKOFF_SECONDS[attempt - 1])
@@ -110,9 +114,11 @@ class YahooFinanceSource(BaseSource):
                     auto_adjust=False,
                     actions=False,
                     timeout=TIMEOUT_SECONDS,
-                    raise_errors=True,
                 )
                 metadata = getattr(ticker, "history_metadata", None) or {}
+            except TypeError:
+                # A changed yfinance API is a bug, not a vendor outage: no retry.
+                raise
             except Exception as exc:  # yfinance raises many types; text never logged
                 logger.warning(
                     "yahoo_finance history failed for %s (%s), attempt %d",
@@ -120,14 +126,16 @@ class YahooFinanceSource(BaseSource):
                     type(exc).__name__,
                     attempt + 1,
                 )
+                last_code = VENDOR_UNAVAILABLE
                 continue
             if frame is None or len(frame) == 0:
+                last_code = EMPTY_RESPONSE
                 logger.warning(
                     "yahoo_finance returned no rows for %s, attempt %d", asset.symbol, attempt + 1
                 )
                 continue
             return frame, metadata
-        raise SourceError(VENDOR_UNAVAILABLE)
+        raise SourceError(last_code)
 
     def fetch(self, asset: AssetTarget, window: FetchWindow) -> RawRecord:
         frame, metadata = self._history(asset, window)

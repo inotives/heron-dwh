@@ -176,3 +176,21 @@ def test_logs_never_hold_the_key_or_body(caplog) -> None:
         _source(recorder).fetch(BTC, WINDOW)
     assert FAKE_KEY not in caplog.text
     assert "secret-body" not in caplog.text
+
+
+def test_oversized_bodies_are_refused_while_streaming(monkeypatch) -> None:
+    import src.sources.coingecko.connector as connector
+
+    monkeypatch.setattr(connector, "MAX_RESPONSE_BYTES", 64)
+    source = _source(Recorder(_json({**GOOD, "pad": "x" * 200})))
+    with pytest.raises(SourceError) as info:
+        source.fetch(BTC, WINDOW)
+    assert info.value.code == "invalid_response"
+
+
+def test_retry_after_is_not_slept_after_the_last_attempt() -> None:
+    limited = [_json({}, 429, **{"retry-after": "7"}) for _ in range(3)]
+    sleeps: list[float] = []
+    with pytest.raises(SourceError):
+        _source(Recorder(*limited), sleeps=sleeps).fetch(BTC, WINDOW)
+    assert sleeps.count(7.0) == 2
