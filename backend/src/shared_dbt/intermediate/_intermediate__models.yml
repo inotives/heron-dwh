@@ -1,0 +1,19 @@
+version: 2
+
+models:
+  - name: int__asset_daily_ohlcv
+    description: >
+      Yahoo daily OHLCV of active tracked assets, fetched with the ticker of
+      the asset's current active yahoo_finance mapping. One row per asset and
+      day, including the current (incomplete) UTC day.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [asset_id, price_date]
+    columns:
+      - name: asset_id
+        data_tests: [not_null]
+      - name: price_date
+        data_tests: [not_null]
+      - name: close
+        data_tests: [not_null]

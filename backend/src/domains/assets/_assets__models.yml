@@ -1,0 +1,42 @@
+version: 2
+
+models:
+  - name: dim_assets
+    description: >
+      Every tracked asset with its class, status, the vendor ids of its active
+      mappings, and the id from the imported tracked-assets CSV.
+    columns:
+      - name: asset_id
+        data_tests: [unique, not_null]
+      - name: symbol
+        data_tests: [unique, not_null]
+      - name: asset_class
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [crypto, equity, etf, commodity]
+      - name: is_active
+        data_tests: [not_null]
+      - name: yahoo_ticker
+        description: Ticker of the active yahoo_finance mapping; null when none.
+      - name: coingecko_id
+        description: Coin id of the active coingecko mapping; null when none.
+      - name: csv_id
+        description: The id column of tracked-assets.csv, when imported from it.
+
+  - name: dim_coingecko_coins
+    description: Every coin of the latest CoinGecko /coins/list snapshot.
+    columns:
+      - name: coin_id
+        data_tests: [unique, not_null]
+      - name: platforms
+        description: Platform id to contract address; empty object when none.
+
+  - name: dim_coingecko_asset_platforms
+    description: Every asset platform of the latest CoinGecko /asset_platforms snapshot.
+    columns:
+      - name: platform_id
+        data_tests: [unique, not_null]
+      - name: chain_identifier
+        description: EVM chain id; null for non-EVM platforms.

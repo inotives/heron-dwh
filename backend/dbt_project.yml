@@ -47,10 +47,16 @@ models:
       +schema: staging
     yahoo_finance:
       +schema: staging
+    # Marts: mcp_reader reads them (D8); dbt re-applies the grant on every
+    # rebuild of a table.
     assets:
       +schema: mart
+      +grants:
+        select: ["mcp_reader"]
     market_prices:
       +schema: mart
+      +grants:
+        select: ["mcp_reader"]
 
 # Seeds are static reference data, loaded like a source into staging.
 seeds:

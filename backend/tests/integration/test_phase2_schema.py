@@ -197,9 +197,18 @@ EXPECTED_SEED = {
 }
 
 
+# Other modules share the stack and leave their own assets behind, deactivated
+# (config rows are not deleted); they all use symbols starting with IT.
+NOT_TEST_ASSET = "symbol NOT LIKE 'IT%'"
+
+
 def test_starter_seed_content(conns) -> None:
     assert _seed_rows(conns["migrator"]) == EXPECTED_SEED
-    count = conns["migrator"].execute("SELECT count(*) FROM config.tracked_assets").fetchone()
+    count = (
+        conns["migrator"]
+        .execute(f"SELECT count(*) FROM config.tracked_assets WHERE {NOT_TEST_ASSET}")  # noqa: S608
+        .fetchone()
+    )
     assert count == (4,)
 
 
@@ -229,8 +238,10 @@ def test_starter_seed_is_idempotent(stack: ComposeStack, conns) -> None:
     counts = (
         conns["migrator"]
         .execute(
-            "SELECT (SELECT count(*) FROM config.tracked_assets), "
-            "(SELECT count(*) FROM config.asset_source_mappings)"
+            f"SELECT (SELECT count(*) FROM config.tracked_assets WHERE {NOT_TEST_ASSET}), "  # noqa: S608
+            "(SELECT count(*) FROM config.asset_source_mappings m"
+            " JOIN config.tracked_assets a ON a.id = m.asset_id"
+            f" WHERE a.{NOT_TEST_ASSET})"
         )
         .fetchone()
     )

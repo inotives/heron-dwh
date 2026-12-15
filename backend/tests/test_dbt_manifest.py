@@ -102,7 +102,13 @@ def _copy_project(tmp_path: Path) -> Path:
 
 @pytest.mark.skipif(not DBT.exists(), reason="dbt is not installed in this environment")
 def test_every_node_builds_in_its_layer(tmp_path: Path) -> None:
-    assert violations(_parse(BACKEND, tmp_path)) == []
+    manifest = _parse(BACKEND, tmp_path)
+    assert violations(manifest) == []
+    # The check must not pass on an empty project: every layer has a model.
+    schemas = {
+        node["schema"] for node in manifest["nodes"].values() if node["resource_type"] == "model"
+    }
+    assert schemas == {"staging", "intermediate", "mart"}
 
 
 @pytest.mark.skipif(not DBT.exists(), reason="dbt is not installed in this environment")
