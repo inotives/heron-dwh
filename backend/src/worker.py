@@ -1,4 +1,7 @@
-"""Ephemeral worker entrypoint: ``python -m src.worker ingest`` (spec 6, D17).
+"""Ephemeral worker entrypoint: ``python -m src.worker ingest|dbt`` (spec 6, D17).
+
+``dbt`` (IP-0004) runs one ``dbt build`` as ``dbt_transformer``; see
+``run_dbt``. The rest of this text describes ``ingest``.
 
 The orchestrator starts this in a worker container with an explicit
 environment and nothing else:
@@ -32,10 +35,13 @@ import contextlib
 import json
 import logging
 import os
+import re
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Final, TextIO
 from uuid import UUID
 
@@ -379,18 +385,197 @@ async def _main_ingest(
         await engine.dispose()
 
 
+# --- dbt build (IP-0004 dbt worker contract) ----------------------------------
+
+DBT_FAILED: Final = "dbt_failed"
+DBT_ERROR: Final = "dbt_error"
+MISSING_RUN_RESULTS: Final = "missing_run_results"
+MAX_FAILED_IDS: Final = 50
+PROJECT_DIR: Final = Path(__file__).resolve().parents[1]
+# dbt node statuses counted in the result; anything else counts as "other".
+DBT_STATUSES: Final = frozenset(
+    {"success", "error", "fail", "warn", "pass", "skipped", "runtime error"}
+)
+FAILED_STATUSES: Final = frozenset({"error", "fail", "runtime error"})
+# A dbt unique_id: resource type, package and dotted names. Never message text.
+UNIQUE_ID: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,255}")
+
+
+class DbtSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        case_sensitive=False, extra="ignore", hide_input_in_errors=True
+    )
+
+    db_host: str = Field(min_length=1)
+    db_port: int = Field(ge=1, le=65535)
+    db_name: str = Field(min_length=1)
+    dbt_env_secret_transformer_password: SecretStr
+    heron_job_run_id: UUID
+    dbt_profiles_dir: str = Field(min_length=1)
+    dbt_target_path: str = Field(min_length=1)
+    dbt_log_path: str = Field(min_length=1)
+
+    @field_validator("dbt_env_secret_transformer_password")
+    @classmethod
+    def _password_set(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value().strip()
+        if not raw or raw == PLACEHOLDER_SECRET:
+            raise ValueError("is empty or the change-me placeholder")
+        return value
+
+
+@dataclass
+class DbtResult:
+    job_run_id: str | None
+    status: str = "failed"
+    error: str | None = None
+    build: dict[str, Any] | None = None
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                RESULT_MARKER: 1,
+                "status": self.status,
+                "job_run_id": self.job_run_id,
+                "error": self.error,
+                "build": self.build,
+            },
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+
+def summarize_run_results(path: Path) -> dict[str, Any] | None:
+    """Counts, elapsed time and failed node ids from run_results.json; no messages."""
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return None
+    results = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(results, list):
+        return None
+    counts: dict[str, int] = {}
+    failed: list[str] = []
+    failed_total = 0
+    for node in results:
+        if not isinstance(node, dict):
+            return None
+        status = node.get("status")
+        key = status if status in DBT_STATUSES else "other"
+        counts[key] = counts.get(key, 0) + 1
+        if status in FAILED_STATUSES or key == "other":
+            failed_total += 1
+            unique_id = node.get("unique_id")
+            if (
+                len(failed) < MAX_FAILED_IDS
+                and isinstance(unique_id, str)
+                and UNIQUE_ID.fullmatch(unique_id)
+            ):
+                failed.append(unique_id)
+    elapsed = body.get("elapsed_time")
+    if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed != elapsed:
+        elapsed = None
+    return {
+        "counts": dict(sorted(counts.items())),
+        "nodes": len(results),
+        "elapsed_seconds": None if elapsed is None else round(float(elapsed), 3),
+        "failed": failed,
+        "failed_total": failed_total,
+    }
+
+
+DbtRunner = Callable[[list[str], dict[str, str]], int]
+
+
+def _run_dbt_process(argv: list[str], env: dict[str, str]) -> int:
+    """Run dbt with its output on stderr, so stdout keeps only the result line."""
+    completed = subprocess.run(  # noqa: S603 - fixed argv, the image's own dbt
+        argv,
+        cwd=PROJECT_DIR,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=sys.stderr.fileno(),
+        stderr=sys.stderr.fileno(),
+        check=False,
+    )
+    return completed.returncode
+
+
+def run_dbt(settings: DbtSettings, runner: DbtRunner = _run_dbt_process) -> DbtResult:
+    """One full ``dbt build``; exit 0 and readable run results mean success."""
+    result = DbtResult(job_run_id=str(settings.heron_job_run_id))
+    run_results = Path(settings.dbt_target_path) / "run_results.json"
+    with contextlib.suppress(FileNotFoundError):
+        run_results.unlink()  # never report an earlier build
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", "/tmp"),  # noqa: S108 - tmpfs in the worker
+        "DB_HOST": settings.db_host,
+        "DB_PORT": str(settings.db_port),
+        "DB_NAME": settings.db_name,
+        "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": (
+            settings.dbt_env_secret_transformer_password.get_secret_value()
+        ),
+        "DBT_PROFILES_DIR": settings.dbt_profiles_dir,
+        "DBT_TARGET_PATH": settings.dbt_target_path,
+        "DBT_LOG_PATH": settings.dbt_log_path,
+        "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
+        "DBT_USE_COLORS": "false",
+    }
+    argv = [
+        str(Path(sys.executable).parent / "dbt"),
+        "build",
+        "--project-dir",
+        str(PROJECT_DIR),
+        "--log-format",
+        "text",
+    ]
+    logger.info("dbt build: starting")
+    exit_code = runner(argv, env)
+    result.build = summarize_run_results(run_results)
+    if result.build is None:
+        result.error = MISSING_RUN_RESULTS if exit_code in (0, 1) else DBT_ERROR
+    elif exit_code == 0:
+        result.status = "success"
+    else:
+        result.error = DBT_FAILED if exit_code == 1 else DBT_ERROR
+    logger.info("dbt build: exit code %d, status %s", exit_code, result.status)
+    return result
+
+
+def main_dbt(out: TextIO, runner: DbtRunner = _run_dbt_process) -> int:
+    try:
+        settings = DbtSettings()  # type: ignore[call-arg]
+    except ValidationError as exc:
+        names = sorted({str(err["loc"][0]).upper() for err in exc.errors() if err.get("loc")})
+        logger.error("invalid worker configuration: %s", ", ".join(names))
+        print(DbtResult(None, error=INVALID_CONFIG).to_json(), file=out)
+        return 1
+    try:
+        result = run_dbt(settings, runner)
+    except Exception as exc:
+        logger.error("worker failed (%s)", type(exc).__name__)
+        result = DbtResult(str(settings.heron_job_run_id), error=UNEXPECTED_ERROR)
+    out.flush()
+    print(result.to_json(), file=out, flush=True)
+    return 0 if result.status == "success" else 1
+
+
 def main(
     argv: Sequence[str] | None = None,
     out: TextIO | None = None,
     source_factory: Callable[
         [SourceName, SourceOptions], BaseSource | CatalogueSource
     ] = SourceRegistry.create,
+    dbt_runner: DbtRunner = _run_dbt_process,
 ) -> int:
     out = out or sys.stdout
     args = list(sys.argv[1:] if argv is None else argv)
     _configure_logging()
+    if args == ["dbt"]:
+        return main_dbt(out, dbt_runner)
     if args != ["ingest"]:
-        logger.error("usage: python -m src.worker ingest")
+        logger.error("usage: python -m src.worker ingest|dbt")
         print(IngestionResult(None, None, None, error=INVALID_CONFIG).to_json(), file=out)
         return 1
     try:
