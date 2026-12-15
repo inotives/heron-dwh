@@ -24,9 +24,10 @@
 #
 # Networks (D18) have no fixed names, so project `heron` gets heron_docker,
 # heron_data and heron_edge, and another project (for example heron-test)
-# gets its own copies. egress is declared, but Compose creates a network only
-# when a service joins it, so heron_egress appears once ingestion workers use
-# it (Phase 2). No service sets container_name.
+# gets its own copies. egress is declared, but no service here joins it, so
+# Compose does not create it: the backend orchestrator creates heron_egress
+# with this project's Compose labels when it first needs it (IP-0003), and
+# `docker compose down` removes it. No service sets container_name.
 
 name: heron
 
@@ -88,6 +89,12 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - docker
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2375/_ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
     restart: unless-stopped
 
   backend:
@@ -102,6 +109,9 @@ services:
       DB_NAME: ${DB_NAME:-heron}
       APP_WRITER_PASSWORD: ${APP_WRITER_PASSWORD:?APP_WRITER_PASSWORD is required}
       MCP_READER_PASSWORD: ${MCP_READER_PASSWORD:?MCP_READER_PASSWORD is required}
+      # Passed only to ingestion workers; the backend never connects as
+      # ingest_writer (D17).
+      INGEST_WRITER_PASSWORD: ${INGEST_WRITER_PASSWORD:?INGEST_WRITER_PASSWORD is required}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
       JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-60}
       # Seed accounts (spec 4.4). The data_engineer and data_analyst pairs are
@@ -113,6 +123,16 @@ services:
       SEED_DATA_ANALYST_EMAIL: ${SEED_DATA_ANALYST_EMAIL:-}
       SEED_DATA_ANALYST_PASSWORD: ${SEED_DATA_ANALYST_PASSWORD:-}
       DOCKER_HOST: tcp://docker-proxy:2375
+      # Ingestion workers (IP-0003). COINGECKO_API_KEY is optional.
+      COINGECKO_API_KEY: ${COINGECKO_API_KEY:-}
+      WORKER_IMAGE_NAME: ${WORKER_IMAGE_NAME:-heron-backend:latest}
+      DEV_WORKSPACE_PATH: ${DEV_WORKSPACE_PATH:-}
+      INGEST_SCHEDULE_ENABLED: ${INGEST_SCHEDULE_ENABLED:-false}
+      INGEST_SCHEDULE_COINGECKO: ${INGEST_SCHEDULE_COINGECKO:-0 1 * * *}
+      INGEST_SCHEDULE_YAHOO_FINANCE: ${INGEST_SCHEDULE_YAHOO_FINANCE:-15 1 * * *}
+      INGEST_LOOKBACK_DAYS: ${INGEST_LOOKBACK_DAYS:-30}
+      JOB_LOG_RETENTION_DAYS: ${JOB_LOG_RETENTION_DAYS:-30}
+      JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS:-900}
     networks:
       - data
       - docker
@@ -125,7 +145,7 @@ services:
       migrate:
         condition: service_completed_successfully
       docker-proxy:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -194,8 +214,8 @@ networks:
     internal: true
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
-  # Internet egress for ingestion workers only (Phase 2). Declared only:
-  # Compose creates it when a service joins it, and no Phase 0 service does.
+  # Internet egress for ingestion workers only (D18). Declared only: no
+  # service here joins it, so the orchestrator creates it (see the header).
   egress: {}
   # Published ports: backend and frontend.
   edge: {}

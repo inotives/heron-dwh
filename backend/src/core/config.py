@@ -8,14 +8,21 @@ message names only the variable, never the value.
 The runtime backend never reads ``MIGRATOR_PASSWORD`` (D19). Alembic reads its
 own credentials in ``alembic/env.py``.
 
+Worker settings (IP-0003): the backend holds ``INGEST_WRITER_PASSWORD`` and the
+optional ``COINGECKO_API_KEY`` only to pass them to ingestion workers (D17); it
+never connects as ``ingest_writer``. ``COINGECKO_BASE_URL`` is a test-only
+override, refused unless ``HERON_ALLOW_VENDOR_URL_OVERRIDE`` is true.
+
 Seed accounts (spec 4.4): the super_admin pair is required. The data_engineer
 and data_analyst pairs are optional: a pair is skipped when both values are
 empty and refused when only one is set. Seed emails are stored normalized and
 seed passwords follow the login password policy (12 to 128 characters).
 """
 
+from pathlib import PurePosixPath
 from typing import Final
 
+from apscheduler.triggers.cron import CronTrigger
 from pydantic import Field, SecretStr, ValidationError, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -27,6 +34,9 @@ JWT_SECRET_MIN_LENGTH: Final = 32
 # Role names are fixed in code; only their passwords come from the environment.
 APP_WRITER_ROLE: Final = "app_writer"
 MCP_READER_ROLE: Final = "mcp_reader"
+INGEST_WRITER_ROLE: Final = "ingest_writer"
+
+DEFAULT_WORKER_IMAGE: Final = "heron-backend:latest"
 
 # Optional seed pairs: email field -> password field.
 _OPTIONAL_SEED_PAIRS: Final = {
@@ -56,6 +66,8 @@ class Settings(BaseSettings):
 
     app_writer_password: SecretStr
     mcp_reader_password: SecretStr
+    # Passed only to ingestion workers (D17); the backend never connects with it.
+    ingest_writer_password: SecretStr
 
     # Login JWT signing key (HS256) and lifetime (spec 4.2).
     jwt_secret_key: SecretStr
@@ -70,7 +82,25 @@ class Settings(BaseSettings):
     seed_data_analyst_email: str = ""
     seed_data_analyst_password: SecretStr = Field(default=SecretStr(""), validate_default=True)
 
-    @field_validator("app_writer_password", "mcp_reader_password", "jwt_secret_key")
+    # Ingestion workers (IP-0003). An empty key runs CoinGecko keyless.
+    coingecko_api_key: SecretStr = SecretStr("")
+    worker_image_name: str = DEFAULT_WORKER_IMAGE
+    # Docker host path of backend/, bind-mounted read-only at /app (dev only, D6).
+    dev_workspace_path: str = ""
+    ingest_schedule_enabled: bool = False
+    ingest_schedule_coingecko: str = "0 1 * * *"
+    ingest_schedule_yahoo_finance: str = "15 1 * * *"
+    ingest_lookback_days: int = Field(default=30, ge=1, le=365)
+    job_log_retention_days: int = Field(default=30, ge=1, le=3650)
+    job_timeout_seconds: int = Field(default=900, ge=60, le=86400)
+    # Test-only vendor URL override. Field order matters: the URL validator
+    # reads the flag.
+    heron_allow_vendor_url_override: bool = False
+    coingecko_base_url: str = ""
+
+    @field_validator(
+        "app_writer_password", "mcp_reader_password", "ingest_writer_password", "jwt_secret_key"
+    )
     @classmethod
     def _reject_empty_or_placeholder(cls, value: SecretStr) -> SecretStr:
         raw = value.get_secret_value().strip()
@@ -79,6 +109,57 @@ class Settings(BaseSettings):
         if raw == PLACEHOLDER_SECRET:
             raise ValueError("is still the change-me placeholder")
         return value
+
+    @field_validator("coingecko_api_key")
+    @classmethod
+    def _optional_key_not_placeholder(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value().strip()
+        if raw == PLACEHOLDER_SECRET:
+            raise ValueError("is still the change-me placeholder; set a key or leave it empty")
+        if any(ch.isspace() or not ch.isprintable() for ch in raw):
+            raise ValueError("contains whitespace or control characters")
+        return SecretStr(raw)
+
+    @field_validator("worker_image_name")
+    @classmethod
+    def _check_image_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value or any(ch.isspace() for ch in value):
+            raise ValueError("must be a non-empty image reference without spaces")
+        return value
+
+    @field_validator("dev_workspace_path")
+    @classmethod
+    def _check_dev_workspace_path(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        path = PurePosixPath(value)
+        if not path.is_absolute() or ".." in path.parts or ":" in value or "," in value:
+            raise ValueError("must be an absolute path without '..', ':' or ','")
+        return str(path)
+
+    @field_validator("ingest_schedule_coingecko", "ingest_schedule_yahoo_finance")
+    @classmethod
+    def _check_cron(cls, value: str) -> str:
+        value = " ".join(value.split())
+        try:
+            CronTrigger.from_crontab(value, timezone="UTC")
+        except ValueError:
+            raise ValueError("is not a valid 5-field cron expression") from None
+        return value
+
+    @field_validator("coingecko_base_url")
+    @classmethod
+    def _check_vendor_url_override(cls, value: str, info: ValidationInfo) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        if not info.data.get("heron_allow_vendor_url_override"):
+            raise ValueError("is set but HERON_ALLOW_VENDOR_URL_OVERRIDE is not true")
+        if not value.startswith(("http://", "https://")) or any(ch.isspace() for ch in value):
+            raise ValueError("must be an http:// or https:// URL")
+        return value.rstrip("/")
 
     @field_validator("jwt_secret_key")
     @classmethod
