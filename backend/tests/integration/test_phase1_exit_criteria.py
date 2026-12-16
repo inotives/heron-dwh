@@ -412,6 +412,7 @@ async def test_seed_advisory_lock_serializes_concurrent_runs(stack: ComposeStack
         app_writer_password=stack.passwords["app_writer"],
         mcp_reader_password=stack.passwords["mcp_reader"],
         ingest_writer_password=stack.passwords["ingest_writer"],
+        dbt_transformer_password=stack.passwords["dbt_transformer"],
         jwt_secret_key=stack.jwt_secret_key,
         seed_superadmin_email=email,
         seed_superadmin_password=stack.seed_passwords["super_admin"],

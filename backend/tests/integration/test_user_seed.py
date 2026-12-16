@@ -163,6 +163,7 @@ async def test_unset_optional_pairs_are_skipped(backend: ComposeStack) -> None:
         app_writer_password=backend.passwords["app_writer"],
         mcp_reader_password=backend.passwords["mcp_reader"],
         ingest_writer_password=backend.passwords["ingest_writer"],
+        dbt_transformer_password=backend.passwords["dbt_transformer"],
         jwt_secret_key=backend.jwt_secret_key,
         seed_superadmin_email=email,
         seed_superadmin_password=backend.seed_passwords["super_admin"],

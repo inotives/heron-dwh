@@ -42,6 +42,7 @@ def test_backend_holds_only_its_own_role_passwords(stack, environments) -> None:
     env = environments["backend"]
     assert sorted(key for key in env if key.endswith("_PASSWORD")) == [
         "APP_WRITER_PASSWORD",
+        "DBT_TRANSFORMER_PASSWORD",
         "INGEST_WRITER_PASSWORD",
         "MCP_READER_PASSWORD",
         "SEED_DATA_ANALYST_PASSWORD",
@@ -66,7 +67,11 @@ def test_only_backend_holds_the_seed_passwords(stack, environments) -> None:
 
 def test_dbt_holds_only_dbt_transformer_password(stack, environments) -> None:
     env = environments["dbt"]
-    assert sorted(key for key in env if key.endswith("_PASSWORD")) == ["DBT_TRANSFORMER_PASSWORD"]
+    # profiles.yml reads the DBT_ENV_SECRET_ name, which dbt scrubs from logs.
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == [
+        "DBT_ENV_SECRET_TRANSFORMER_PASSWORD"
+    ]
+    assert env["DBT_ENV_SECRET_TRANSFORMER_PASSWORD"] == stack.passwords["dbt_transformer"]
     others = {pw for role, pw in stack.passwords.items() if role != "dbt_transformer"}
     assert _names_holding(env, others | {stack.superuser_password}) == []
 
@@ -136,3 +141,24 @@ def test_backend_waits_for_a_healthy_docker_proxy(stack) -> None:
         "service_healthy"
     )
     assert "healthcheck" in config["services"]["docker-proxy"]
+
+
+def test_import_assets_holds_only_app_writer_password(stack, environments) -> None:
+    env = environments["import-assets"]
+    assert sorted(key for key in env if key.endswith("_PASSWORD")) == ["APP_WRITER_PASSWORD"]
+    assert env["APP_WRITER_PASSWORD"] == stack.passwords["app_writer"]
+    others = {pw for role, pw in stack.passwords.items() if role != "app_writer"}
+    assert _names_holding(env, others | {stack.superuser_password, stack.jwt_secret_key}) == []
+
+
+def test_import_assets_is_isolated(stack) -> None:
+    config = json.loads(stack.compose("--profile", "*", "config", "--format", "json").stdout)
+    service = config["services"]["import-assets"]
+    assert sorted(service["networks"]) == ["data"]
+    assert service["read_only"] is True
+    assert service["cap_drop"] == ["ALL"]
+    mounts = service["volumes"]
+    assert [(m["type"], m["target"], m.get("read_only")) for m in mounts] == [
+        ("bind", "/data", True)
+    ]
+    assert "docker.sock" not in json.dumps(service)

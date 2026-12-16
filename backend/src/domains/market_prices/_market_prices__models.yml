@@ -1,0 +1,24 @@
+version: 2
+
+models:
+  - name: fct_daily_ohlcv
+    description: >
+      One row per tracked asset and completed UTC day: open, high, low, close,
+      adjusted close and volume from Yahoo Finance. Only active assets, and
+      only rows fetched with the asset's current Yahoo ticker.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [asset_id, price_date]
+    columns:
+      - name: asset_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_assets')
+                field: asset_id
+      - name: price_date
+        data_tests: [not_null]
+      - name: close
+        data_tests: [not_null]

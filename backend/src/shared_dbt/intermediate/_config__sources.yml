@@ -1,0 +1,12 @@
+# The asset registry (spec 5.3), owned by migrator and edited through the API
+# and the tracked-assets import. dbt_transformer reads it; intermediate and
+# mart models join to it, staging never does.
+version: 2
+
+sources:
+  - name: config
+    schema: config
+    description: DB-backed asset and vendor mapping registry.
+    tables:
+      - name: tracked_assets
+      - name: asset_source_mappings

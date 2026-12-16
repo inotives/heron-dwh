@@ -13,10 +13,12 @@ from uuid import UUID, uuid4
 import pytest
 
 import src.worker as worker
-from src.sources import SourceName
+from src.sources import CATALOGUE_SOURCES, SourceName
 from src.sources.base import (
     AssetTarget,
     BaseSource,
+    CatalogueRecord,
+    CatalogueSource,
     FetchWindow,
     RawRecord,
     SourceError,
@@ -24,7 +26,7 @@ from src.sources.base import (
     strip_nul,
 )
 from src.sources.registry import SourceOptions, SourceRegistry
-from src.worker import IngestionResult, WorkerSettings, run_ingest
+from src.worker import IngestionResult, WorkerSettings, run_catalogues, run_ingest
 
 FAKE_PASSWORD = "test-secret-not-real-ingest"
 FAKE_KEY = "test-secret-not-real-coingecko"
@@ -74,6 +76,32 @@ class FakeSource(BaseSource):
         self.closed = True
 
 
+class FakeCatalogueSource(CatalogueSource):
+    name = SourceName.COINGECKO
+    raw_tables = ("coingecko_coins", "coingecko_asset_platforms")
+
+    def __init__(self, error: str | None = None, invalid: str | None = None) -> None:
+        self.error = error
+        self.invalid = invalid
+        self.closed = False
+
+    def fetch_catalogues(self) -> list[CatalogueRecord]:
+        if self.error:
+            raise SourceError(self.error)
+        return [
+            CatalogueRecord(table, {"path": f"/{table}"}, [{"id": "a"}, {"id": "b"}], 0, 1)
+            for table in self.raw_tables
+        ]
+
+    def validate_catalogue(self, record: CatalogueRecord) -> CatalogueRecord:
+        if record.raw_table == self.invalid:
+            raise SourceError("invalid_response")
+        return CatalogueRecord(**{**record.__dict__, "rows": len(record.payload)})
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class FakeRepository:
     def __init__(self, targets, read_error=None, load_error=None) -> None:
         self.targets = targets
@@ -91,6 +119,9 @@ class FakeRepository:
             raise self.load_error
         self.loaded.append((batch_id, list(records)))
         return len(records)
+
+    async def load_catalogues(self, source, batch_id, records) -> int:
+        return await self.load(source, batch_id, records)
 
 
 @pytest.fixture
@@ -194,13 +225,81 @@ def test_base_url_override_needs_the_flag(env) -> None:
     assert refused.source_options().coingecko_base_url == ""
 
 
+def test_catalogue_sources_match_the_connectors() -> None:
+    catalogues = {n for n in SourceName if issubclass(SourceRegistry.connector(n), CatalogueSource)}
+    assert catalogues == CATALOGUE_SOURCES
+
+
 def test_registry_builds_each_source() -> None:
     assert set(SourceRegistry.names()) == set(SourceName)
     for name in SourceName:
         source = SourceRegistry.create(name, SourceOptions())
         assert source.name is name
-        assert SourceRegistry.raw_table(name) == source.raw_table
+        assert isinstance(source, SourceRegistry.connector(name))
         source.close()
+
+
+# --- run_catalogues -------------------------------------------------------------
+
+
+async def test_catalogues_load_one_row_per_endpoint(env) -> None:
+    repo = FakeRepository([])
+    result = await run_catalogues(_settings(env), repo, FakeCatalogueSource())
+    assert (result.status, result.rows_written, result.error) == ("success", 2, None)
+    assert result.window is None
+    assert [(c.table, c.status, c.rows, c.nul_stripped) for c in result.catalogues] == [
+        ("coingecko_coins", "loaded", 2, 1),
+        ("coingecko_asset_platforms", "loaded", 2, 1),
+    ]
+    batch_id, records = repo.loaded[0]
+    assert batch_id == JOB_ID
+    assert [r.raw_table for r in records] == ["coingecko_coins", "coingecko_asset_platforms"]
+
+
+async def test_catalogue_fetch_failure_loads_nothing(env) -> None:
+    repo = FakeRepository([])
+    result = await run_catalogues(
+        _settings(env), repo, FakeCatalogueSource(error="vendor_unavailable")
+    )
+    assert (result.status, result.error, result.rows_written) == (
+        "failed",
+        "vendor_unavailable",
+        0,
+    )
+    assert repo.loaded == []
+    assert [(c.status, c.error) for c in result.catalogues] == [
+        ("failed", "vendor_unavailable"),
+        ("not_run", None),
+    ]
+
+
+async def test_catalogue_validation_failure_loads_nothing(env) -> None:
+    repo = FakeRepository([])
+    source = FakeCatalogueSource(invalid="coingecko_asset_platforms")
+    result = await run_catalogues(_settings(env), repo, source)
+    assert (result.status, result.error) == ("failed", "invalid_response")
+    assert repo.loaded == []
+
+
+async def test_catalogue_load_error_is_a_fixed_code(env, caplog) -> None:
+    caplog.set_level(logging.DEBUG)
+    repo = FakeRepository([], load_error=RuntimeError(f"password={FAKE_PASSWORD}"))
+    result = await run_catalogues(_settings(env), repo, FakeCatalogueSource())
+    assert (result.status, result.error) == ("failed", "load_failed")
+    assert FAKE_PASSWORD not in caplog.text
+
+
+def test_main_runs_a_catalogue_source_without_reading_mappings(env, monkeypatch) -> None:
+    env()
+    repo = FakeRepository([], read_error=AssertionError("mappings read"))
+    source = FakeCatalogueSource()
+    code, lines = _run_main(monkeypatch, ["ingest"], repo, source)
+    assert code == 0
+    result = json.loads(lines[-1])
+    assert result["status"] == "success"
+    assert result["assets"] == []
+    assert [c["table"] for c in result["catalogues"]] == list(source.raw_tables)
+    assert source.closed
 
 
 # --- main(): the output contract ----------------------------------------------
@@ -272,8 +371,8 @@ def test_main_refuses_a_base_url_without_the_flag(env, monkeypatch) -> None:
     assert json.loads(lines[-1])["error"] == "invalid_config"
 
 
-@pytest.mark.parametrize("argv", [[], ["dbt"], ["ingest", "--extra"]])
-def test_main_accepts_only_the_ingest_command(env, monkeypatch, argv) -> None:
+@pytest.mark.parametrize("argv", [[], ["report"], ["ingest", "--extra"], ["dbt", "--debug"]])
+def test_main_accepts_only_the_ingest_and_dbt_commands(env, monkeypatch, argv) -> None:
     env()
     code, lines = _run_main(monkeypatch, argv)
     assert code == 1
@@ -371,3 +470,209 @@ def test_strip_nul_replaces_lone_surrogates() -> None:
     assert cleaned == {"a": "x\ufffdy", "b": "ok"}
     assert count == 1
     json.dumps(cleaned).encode("utf-8")
+
+
+# --- dbt build ------------------------------------------------------------------
+
+DBT_PASSWORD = "test-secret-not-real-dbt"
+DBT_ENV = {
+    "DB_HOST": "db",
+    "DB_PORT": "5432",
+    "DB_NAME": "heron",
+    "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": DBT_PASSWORD,
+    "HERON_JOB_RUN_ID": str(JOB_ID),
+    "DBT_PROFILES_DIR": "/app",
+}
+SECRET_MESSAGE = f"relation failed: password={DBT_PASSWORD} select from raw.x"
+
+
+def _node(unique_id: str, status: str) -> dict:
+    return {
+        "unique_id": unique_id,
+        "status": status,
+        "message": SECRET_MESSAGE,
+        "compiled_code": "select 1",
+        "adapter_response": {"_message": SECRET_MESSAGE},
+    }
+
+
+@pytest.fixture
+def dbt_env(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    for key in [*WORKER_VARS, *DBT_ENV, "DBT_TARGET_PATH", "DBT_LOG_PATH"]:
+        monkeypatch.delenv(key, raising=False)
+    target = tmp_path / "target"
+    target.mkdir()
+
+    def apply(**overrides: str | None):
+        values = {
+            **DBT_ENV,
+            "DBT_TARGET_PATH": str(target),
+            "DBT_LOG_PATH": str(tmp_path / "logs"),
+            **overrides,
+        }
+        for key, value in values.items():
+            if value is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, value)
+        return target
+
+    return apply
+
+
+class FakeDbt:
+    """Stands in for the dbt process: writes run_results.json, returns an exit code."""
+
+    def __init__(self, target, exit_code: int, nodes: list[dict] | None, elapsed=12.3456):
+        self.target = target
+        self.exit_code = exit_code
+        self.nodes = nodes
+        self.elapsed = elapsed
+        self.calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def __call__(self, argv: list[str], env: dict[str, str]) -> int:
+        self.calls.append((argv, env))
+        if self.nodes is not None:
+            body = {"results": self.nodes, "elapsed_time": self.elapsed, "args": {"x": 1}}
+            (self.target / "run_results.json").write_text(json.dumps(body))
+        return self.exit_code
+
+
+def _run_dbt_main(monkeypatch, runner) -> tuple[int, dict]:
+    out = io.StringIO()
+    monkeypatch.setattr(worker, "Repository", None)  # the dbt command never touches it
+    code = worker.main(["dbt"], out=out, dbt_runner=runner)
+    lines = out.getvalue().splitlines()
+    assert len(lines) == 1
+    return code, json.loads(lines[0])
+
+
+def test_dbt_success_reports_counts_and_exits_zero(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    nodes = [_node("model.heron.a", "success"), _node("test.heron.t", "pass")]
+    runner = FakeDbt(target, 0, nodes)
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert code == 0
+    assert result == {
+        "heron_result": 1,
+        "status": "success",
+        "job_run_id": str(JOB_ID),
+        "error": None,
+        "build": {
+            "counts": {"pass": 1, "success": 1},
+            "nodes": 2,
+            "elapsed_seconds": 12.346,
+            "failed": [],
+            "failed_total": 0,
+        },
+    }
+    [(argv, env)] = runner.calls
+    assert argv[1:] == ["build", "--project-dir", str(worker.PROJECT_DIR), "--log-format", "text"]
+    assert "--debug" not in argv and "--log-level" not in argv
+    assert env["DBT_ENV_SECRET_TRANSFORMER_PASSWORD"] == DBT_PASSWORD
+    assert env["DBT_TARGET_PATH"] == str(target)
+    assert not {k for k in env if "INGEST" in k or "COINGECKO" in k}
+
+
+def test_dbt_failing_build_lists_failed_nodes(dbt_env, monkeypatch, caplog) -> None:
+    caplog.set_level(logging.DEBUG)
+    target = dbt_env()
+    nodes = [
+        _node("model.heron.ok", "success"),
+        _node("model.heron.broken", "error"),
+        _node("test.heron.not_null_x", "fail"),
+        _node("model.heron.later", "skipped"),
+        _node("has spaces; drop table", "error"),  # not a unique_id shape: not listed
+    ]
+    code, result = _run_dbt_main(monkeypatch, FakeDbt(target, 1, nodes))
+    assert code == 1
+    assert (result["status"], result["error"]) == ("failed", "dbt_failed")
+    assert result["build"]["failed"] == ["model.heron.broken", "test.heron.not_null_x"]
+    assert result["build"]["failed_total"] == 3
+    assert result["build"]["counts"] == {"error": 2, "fail": 1, "skipped": 1, "success": 1}
+    text = json.dumps(result)
+    for leak in (DBT_PASSWORD, "relation failed", "select", "drop table"):
+        assert leak not in text
+    assert DBT_PASSWORD not in caplog.text
+
+
+def test_dbt_failed_ids_are_capped_at_fifty(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    nodes = [_node(f"model.heron.m{n}", "error") for n in range(80)]
+    _, result = _run_dbt_main(monkeypatch, FakeDbt(target, 1, nodes))
+    assert len(result["build"]["failed"]) == 50
+    assert result["build"]["failed_total"] == 80
+
+
+@pytest.mark.parametrize(("exit_code", "error"), [(0, "missing_run_results"), (2, "dbt_error")])
+def test_dbt_missing_run_results_fails(dbt_env, monkeypatch, exit_code, error) -> None:
+    target = dbt_env()
+    (target / "run_results.json").write_text('{"results": [], "elapsed_time": 1}')  # stale
+    code, result = _run_dbt_main(monkeypatch, FakeDbt(target, exit_code, None))
+    assert code == 1
+    assert (result["status"], result["error"], result["build"]) == ("failed", error, None)
+
+
+def test_dbt_unreadable_run_results_fail(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+
+    def runner(argv, env) -> int:
+        (target / "run_results.json").write_text("{not json")
+        return 0
+
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["error"]) == (1, "missing_run_results")
+
+
+def test_dbt_no_op_is_counted_and_not_failed(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    nodes = [_node("model.heron.a", "success"), _node("operation.heron.hook", "no-op")]
+    _, result = _run_dbt_main(monkeypatch, FakeDbt(target, 0, nodes))
+    assert result["status"] == "success"
+    assert result["build"]["counts"] == {"no-op": 1, "success": 1}
+    assert (result["build"]["failed"], result["build"]["failed_total"]) == ([], 0)
+
+
+def test_dbt_unknown_status_counts_as_other_and_failed(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    nodes = [_node("model.heron.a", "something new")]
+    _, result = _run_dbt_main(monkeypatch, FakeDbt(target, 0, nodes, elapsed="NaN"))
+    assert result["build"]["counts"] == {"other": 1}
+    assert result["build"]["failed"] == ["model.heron.a"]
+    assert result["build"]["elapsed_seconds"] is None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"DBT_ENV_SECRET_TRANSFORMER_PASSWORD": None},
+        {"DBT_ENV_SECRET_TRANSFORMER_PASSWORD": "change-me"},
+        {"HERON_JOB_RUN_ID": "not-a-uuid"},
+        {"DBT_TARGET_PATH": None},
+    ],
+)
+def test_dbt_invalid_config_names_fields_only(dbt_env, monkeypatch, caplog, overrides) -> None:
+    dbt_env(**overrides)
+    runner = FakeDbt(None, 0, None)
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["error"], runner.calls) == (1, "invalid_config", [])
+    assert DBT_PASSWORD not in caplog.text
+
+
+def test_dbt_runner_crash_is_a_fixed_code(dbt_env, monkeypatch, caplog) -> None:
+    dbt_env()
+
+    def runner(argv, env) -> int:
+        raise OSError(f"exec failed {DBT_PASSWORD}")
+
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["error"]) == (1, "unexpected_error")
+    assert DBT_PASSWORD not in caplog.text
+
+
+def test_dbt_infinite_elapsed_time_is_dropped(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    nodes = [_node("model.heron.a", "success")]
+    code, result = _run_dbt_main(monkeypatch, FakeDbt(target, 0, nodes, elapsed=float("inf")))
+    assert code == 0
+    assert result["build"]["elapsed_seconds"] is None

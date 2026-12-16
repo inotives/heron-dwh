@@ -1,13 +1,19 @@
-"""CoinGecko daily market chart (spec 5.2, IP-0003).
+"""CoinGecko catalogues: coins and asset platforms (spec 5.2, IP-0004 D-o).
 
-``GET /coins/{id}/market_chart?vs_currency=<cur>&days=N&interval=daily`` gives
-daily ``prices``, ``market_caps`` and ``total_volumes`` for up to 365 days on
-the Demo plan. The ``/range`` endpoint is not used: on the Demo plan it gives
-hourly points for ranges under 90 days.
+A ``coingecko`` run fetches two catalogue endpoints, each one response for the
+whole vendor catalogue, and lands each as one raw row per run:
+
+- ``GET /coins/list?include_platform=true`` -> ``raw.coingecko_coins``: every
+  coin with its id, symbol, name and contract address per platform.
+- ``GET /asset_platforms`` -> ``raw.coingecko_asset_platforms``.
+
+The per-asset ``market_chart`` fetch of IP-0003 is switched off; its raw table
+stays.
 
 The optional Demo key goes only in the ``x-cg-demo-api-key`` header, never in
-a URL. Without a key the connector paces requests more slowly. Errors carry a
-fixed code; the response body, URL and headers are never logged.
+a URL. Without a key the connector paces requests more slowly. Redirects are
+not followed. Errors carry a fixed code; the response body, URL and headers
+are never logged.
 
 ``base_url`` is the test-only override; the worker passes it only when
 ``HERON_ALLOW_VENDOR_URL_OVERRIDE`` is true.
@@ -16,7 +22,6 @@ fixed code; the response body, URL and headers are never logged.
 import logging
 import time
 from typing import ClassVar, Final
-from urllib.parse import quote
 
 import httpx
 
@@ -28,13 +33,10 @@ from src.sources.base import (
     RATE_LIMITED,
     VENDOR_HTTP_ERROR,
     VENDOR_UNAVAILABLE,
-    AssetTarget,
-    BaseSource,
-    FetchWindow,
-    RawRecord,
+    CatalogueRecord,
+    CatalogueSource,
     Sleep,
     SourceError,
-    is_finite_number,
     parse_json_strict,
     strip_nul,
 )
@@ -43,7 +45,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL: Final = "https://api.coingecko.com/api/v3"
 KEY_HEADER: Final = "x-cg-demo-api-key"
-SERIES: Final = ("prices", "market_caps", "total_volumes")
+COINS_TABLE: Final = "coingecko_coins"
+PLATFORMS_TABLE: Final = "coingecko_asset_platforms"
+# (raw table, path, query parameters), fetched in this order.
+CATALOGUES: Final = (
+    (COINS_TABLE, "/coins/list", {"include_platform": "true"}),
+    (PLATFORMS_TABLE, "/asset_platforms", {}),
+)
+# Text fields each catalogue entry must carry as strings.
+REQUIRED_TEXT: Final = {COINS_TABLE: ("id", "symbol", "name"), PLATFORMS_TABLE: ("id",)}
 
 # Demo plan: 30 calls per minute with a key; keyless use is limited harder.
 PACING_WITH_KEY_SECONDS: Final = 2.5
@@ -52,12 +62,13 @@ ATTEMPTS: Final = 3
 BACKOFF_SECONDS: Final = (5.0, 15.0)
 MAX_RETRY_AFTER_SECONDS: Final = 60.0
 TIMEOUT_SECONDS: Final = 30.0
-MAX_RESPONSE_BYTES: Final = 5 * 1024 * 1024
+# The coin list with platforms is several MiB; anything near this is not a catalogue.
+MAX_RESPONSE_BYTES: Final = 64 * 1024 * 1024
 
 
-class CoinGeckoSource(BaseSource):
+class CoinGeckoSource(CatalogueSource):
     name: ClassVar[SourceName] = SourceName.COINGECKO
-    raw_table: ClassVar[str] = "coingecko_market_chart"
+    raw_tables: ClassVar[tuple[str, ...]] = (COINS_TABLE, PLATFORMS_TABLE)
 
     def __init__(
         self,
@@ -142,43 +153,43 @@ class CoinGeckoSource(BaseSource):
             return body
         raise SourceError(last_code)
 
-    def fetch(self, asset: AssetTarget, window: FetchWindow) -> RawRecord:
-        params = {
-            "vs_currency": asset.base_currency.lower(),
-            "days": str(window.days),
-            "interval": "daily",
-        }
-        # external_id is validated on input; quoting keeps it one path segment.
-        body = self._get(f"/coins/{quote(asset.external_id, safe='')}/market_chart", params)
-        try:
-            payload = parse_json_strict(body)
-        except ValueError:
-            raise SourceError(INVALID_RESPONSE) from None
-        if not isinstance(payload, dict):
-            raise SourceError(INVALID_RESPONSE)
-        payload, nul_count = strip_nul(payload)
-        return RawRecord(
-            asset_id=asset.asset_id,
-            external_id=asset.external_id,
-            request_params={**params, "days": window.days, "window": window.describe()},
-            payload=payload,
-            nul_stripped=nul_count,
-        )
-
-    def validate(self, record: RawRecord) -> RawRecord:
-        payload = record.payload
-        for series in SERIES:
-            points = payload.get(series)
-            if not isinstance(points, list):
+    def fetch_catalogues(self) -> list[CatalogueRecord]:
+        records = []
+        for table, path, params in CATALOGUES:
+            body = self._get(path, params)
+            try:
+                payload = parse_json_strict(body)
+            except ValueError:
+                raise SourceError(INVALID_RESPONSE) from None
+            del body
+            if not isinstance(payload, list):
                 raise SourceError(INVALID_RESPONSE)
-            for point in points:
-                if (
-                    not isinstance(point, list)
-                    or len(point) != 2
-                    or not is_finite_number(point[0])
-                    or not (point[1] is None or is_finite_number(point[1]))
-                ):
-                    raise SourceError(INVALID_RESPONSE)
-        if not payload["prices"]:
+            payload, nul_count = strip_nul(payload)
+            records.append(
+                CatalogueRecord(
+                    raw_table=table,
+                    request_params={"path": path, **params},
+                    payload=payload,
+                    nul_stripped=nul_count,
+                )
+            )
+        return records
+
+    def validate_catalogue(self, record: CatalogueRecord) -> CatalogueRecord:
+        required = REQUIRED_TEXT.get(record.raw_table)
+        if required is None:
+            raise SourceError(INVALID_RESPONSE)
+        for entry in record.payload:
+            if not isinstance(entry, dict):
+                raise SourceError(INVALID_RESPONSE)
+            if any(not isinstance(entry.get(key), str) for key in required):
+                raise SourceError(INVALID_RESPONSE)
+            platforms = entry.get("platforms")
+            if platforms is not None and (
+                not isinstance(platforms, dict)
+                or any(not (v is None or isinstance(v, str)) for v in platforms.values())
+            ):
+                raise SourceError(INVALID_RESPONSE)
+        if not record.payload:
             raise SourceError(EMPTY_RESPONSE)
-        return RawRecord(**{**record.__dict__, "points": len(payload["prices"])})
+        return CatalogueRecord(**{**record.__dict__, "rows": len(record.payload)})

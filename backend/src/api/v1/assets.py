@@ -51,6 +51,7 @@ class AssetClass(StrEnum):
     CRYPTO = "crypto"
     EQUITY = "equity"
     ETF = "etf"
+    COMMODITY = "commodity"
 
 
 def _symbol(value: str) -> str:

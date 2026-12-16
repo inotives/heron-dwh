@@ -12,6 +12,8 @@ Worker settings (IP-0003): the backend holds ``INGEST_WRITER_PASSWORD`` and the
 optional ``COINGECKO_API_KEY`` only to pass them to ingestion workers (D17); it
 never connects as ``ingest_writer``. ``COINGECKO_BASE_URL`` is a test-only
 override, refused unless ``HERON_ALLOW_VENDOR_URL_OVERRIDE`` is true.
+Likewise (IP-0004) it holds ``DBT_TRANSFORMER_PASSWORD`` only to pass it to dbt
+workers; it never connects as ``dbt_transformer``.
 
 Seed accounts (spec 4.4): the super_admin pair is required. The data_engineer
 and data_analyst pairs are optional: a pair is skipped when both values are
@@ -68,6 +70,8 @@ class Settings(BaseSettings):
     mcp_reader_password: SecretStr
     # Passed only to ingestion workers (D17); the backend never connects with it.
     ingest_writer_password: SecretStr
+    # Passed only to dbt workers (IP-0004); the backend never connects with it.
+    dbt_transformer_password: SecretStr
 
     # Login JWT signing key (HS256) and lifetime (spec 4.2).
     jwt_secret_key: SecretStr
@@ -99,7 +103,11 @@ class Settings(BaseSettings):
     coingecko_base_url: str = ""
 
     @field_validator(
-        "app_writer_password", "mcp_reader_password", "ingest_writer_password", "jwt_secret_key"
+        "app_writer_password",
+        "mcp_reader_password",
+        "ingest_writer_password",
+        "dbt_transformer_password",
+        "jwt_secret_key",
     )
     @classmethod
     def _reject_empty_or_placeholder(cls, value: SecretStr) -> SecretStr:

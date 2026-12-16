@@ -1,0 +1,30 @@
+version: 2
+
+models:
+  - name: stg_yahoo_finance__ohlcv
+    description: >
+      Daily OHLCV per asset and ticker from Yahoo Finance. Every batch is
+      unpacked; for each (asset_id, external_id, price_date) the row of the
+      latest batch wins (the last row for that date within one payload).
+      Prices are NUMERIC(24,8). Rows with a null close are dropped before
+      ranking, so a later null close never replaces an earlier real close.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [asset_id, external_id, price_date]
+    columns:
+      - name: asset_id
+        data_tests: [not_null]
+      - name: external_id
+        description: The Yahoo ticker the row was fetched with.
+        data_tests: [not_null]
+      - name: price_date
+        data_tests: [not_null]
+      - name: close
+        data_tests: [not_null]
+      - name: volume
+        description: Traded volume; NUMERIC without scale.
+      - name: currency
+        description: Quote currency from the ticker's history metadata.
+      - name: batch_id
+        description: The yahoo_finance job run that fetched the row.

@@ -26,6 +26,7 @@ from src.core.orchestrator import (
     TIMEOUT,
     WORKER_FAILED,
     ActiveJob,
+    Enqueued,
     JobAlreadyActive,
     LaunchSpec,
     LaunchSpecError,
@@ -34,8 +35,10 @@ from src.core.orchestrator import (
     NoActiveMappings,
     Orchestrator,
     OrchestratorUnavailable,
+    build_dbt_launch_spec,
     build_launch_spec,
     decide,
+    parse_dbt_result,
     parse_result,
     validate_launch_spec,
 )
@@ -45,6 +48,7 @@ from src.sources import SourceName
 WRITER = "test-secret-not-real-writer"
 READER = "test-secret-not-real-reader"
 INGEST = "test-secret-not-real-ingest"
+DBT = "test-secret-not-real-dbt"
 JWT = "test-secret-not-real-jwt-signing-key-0123456789"
 VENDOR = "test-secret-not-real-coingecko"
 ADMIN = "test-secret-not-real-seed-admin"
@@ -61,6 +65,7 @@ def _settings(**overrides: Any) -> Settings:
         "app_writer_password": WRITER,
         "mcp_reader_password": READER,
         "ingest_writer_password": INGEST,
+        "dbt_transformer_password": DBT,
         "jwt_secret_key": JWT,
         "seed_superadmin_email": "admin@example.com",
         "seed_superadmin_password": ADMIN,
@@ -243,6 +248,224 @@ def test_validator_rejects_coingecko_variables_for_yahoo() -> None:
         validate_launch_spec(_mutate(spec, environment=env), SETTINGS, PROJECT, NETWORKS, job_id)
 
 
+def _validate(spec: LaunchSpec, job_id: UUID) -> None:
+    validate_launch_spec(spec, SETTINGS, PROJECT, NETWORKS, job_id)
+
+
+def test_ingestion_workers_never_get_the_dbt_password() -> None:
+    job_id = uuid4()
+    for source in SourceName:
+        spec = _spec(job_id, source)
+        assert DBT not in spec.create["environment"].values()
+        env = {**spec.create["environment"], "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": DBT}
+        with pytest.raises(LaunchSpecError):
+            _validate(_mutate(spec, environment=env), job_id)
+        # Smuggled under an allowed name: still refused.
+        env = {**spec.create["environment"], "HOME": DBT}
+        with pytest.raises(LaunchSpecError):
+            _validate(_mutate(spec, environment=env), job_id)
+
+
+# --- dbt workers (IP-0004) ------------------------------------------------------
+
+
+def _dbt_spec(job_id: UUID, settings=SETTINGS) -> LaunchSpec:
+    return build_dbt_launch_spec(settings, PROJECT, NETWORKS, job_id)
+
+
+def _validate_dbt(spec: LaunchSpec, job_id: UUID, settings=SETTINGS) -> None:
+    validate_launch_spec(spec, settings, PROJECT, NETWORKS, job_id, job_type="dbt")
+
+
+def test_dbt_spec_is_data_only_with_its_own_credential() -> None:
+    job_id = uuid4()
+    spec = _dbt_spec(job_id)
+    _validate_dbt(spec, job_id)
+    create = spec.create
+    assert spec.connect == ()  # never egress (D18)
+    assert create["network"] == NETWORKS.data
+    assert create["command"] == ["python", "-m", "src.worker", "dbt"]
+    assert create["labels"]["heron.job_type"] == "dbt"
+    assert create["environment"] == {
+        "DB_HOST": "db",
+        "DB_PORT": "5432",
+        "DB_NAME": "heron",
+        "DBT_ENV_SECRET_TRANSFORMER_PASSWORD": DBT,
+        "HERON_JOB_RUN_ID": str(job_id),
+        "DBT_PROFILES_DIR": "/app",
+        "DBT_TARGET_PATH": "/tmp/dbt/target",  # noqa: S108 - the worker's tmpfs
+        "DBT_LOG_PATH": "/tmp/dbt/logs",  # noqa: S108
+        "HOME": "/tmp",  # noqa: S108
+    }
+    # Same hardening as an ingestion worker.
+    for key in ("user", "cap_drop", "security_opt", "read_only", "tmpfs", "mem_limit"):
+        assert create[key] == _spec(job_id).create[key]
+
+
+@pytest.mark.parametrize(
+    ("name", "env_change", "connect"),
+    [
+        ("egress", {}, ("heron-test_egress",)),
+        ("ingestion password", {"INGEST_WRITER_PASSWORD": INGEST}, None),
+        ("vendor key", {"COINGECKO_API_KEY": VENDOR}, None),
+        ("vendor key under an allowed name", {"HOME": VENDOR}, None),
+        ("ingestion password as dbt's", {"DBT_ENV_SECRET_TRANSFORMER_PASSWORD": INGEST}, None),
+        ("debug", {"DBT_DEBUG": "true"}, None),
+        ("target path", {"DBT_TARGET_PATH": "/app/target"}, None),
+        ("missing password", {"DBT_ENV_SECRET_TRANSFORMER_PASSWORD": ...}, None),
+    ],
+)
+def test_dbt_validator_refuses_ingestion_access(name, env_change, connect) -> None:
+    job_id = uuid4()
+    spec = _dbt_spec(job_id)
+    env = {**spec.create["environment"]}
+    for key, value in env_change.items():
+        if value is ...:
+            env.pop(key)
+        else:
+            env[key] = value
+    spec = _mutate(spec, environment=env)
+    if connect is not None:
+        spec = replace(spec, connect=connect)
+    with pytest.raises(LaunchSpecError) as info:
+        _validate_dbt(spec, job_id)
+    for secret in (INGEST, VENDOR, DBT):
+        assert secret not in str(info.value)
+
+
+def test_specs_are_checked_against_their_own_job_type() -> None:
+    job_id = uuid4()
+    with pytest.raises(LaunchSpecError):  # a dbt spec is not an ingestion spec
+        validate_launch_spec(_dbt_spec(job_id), SETTINGS, PROJECT, NETWORKS, job_id)
+    with pytest.raises(LaunchSpecError):  # nor the other way round
+        _validate_dbt(_spec(job_id), job_id)
+    with pytest.raises(LaunchSpecError):
+        validate_launch_spec(_spec(job_id), SETTINGS, PROJECT, NETWORKS, job_id, job_type="x")
+
+
+def test_dbt_spec_keeps_the_dev_workspace_mount() -> None:
+    job_id = uuid4()
+    dev = _settings(dev_workspace_path="/Users/dev/heron-dwh/backend")
+    spec = _dbt_spec(job_id, settings=dev)
+    assert spec.create["volumes"] == {
+        "/Users/dev/heron-dwh/backend": {"bind": "/app", "mode": "ro"}
+    }
+    _validate_dbt(spec, job_id, settings=dev)
+
+
+DBT_REDACTOR = Redactor([INGEST, VENDOR, DBT])
+
+
+def _dbt_line(job_id: UUID, **changes: Any) -> str:
+    body = {
+        "heron_result": 1,
+        "status": "failed",
+        "job_run_id": str(job_id),
+        "error": "dbt_failed",
+        "build": {
+            "counts": {"success": 3, "error": 1, "skipped": 2},
+            "nodes": 6,
+            "elapsed_seconds": 4.25,
+            "failed": ["model.heron.fct_daily_ohlcv"],
+            "failed_total": 1,
+            "message": f"password={DBT}",
+        },
+        "logs": "select * from raw.x",
+    }
+    for key, value in changes.items():
+        if key.startswith("build_"):
+            body["build"][key.removeprefix("build_")] = value
+        else:
+            body[key] = value
+    return json.dumps(body)
+
+
+def test_dbt_result_keeps_only_the_contract() -> None:
+    job_id = uuid4()
+    parsed = parse_dbt_result(_dbt_line(job_id), job_id, DBT_REDACTOR)
+    assert parsed == {
+        "status": "failed",
+        "error": "dbt_failed",
+        "build": {
+            "counts": {"error": 1, "skipped": 2, "success": 3},
+            "nodes": 6,
+            "elapsed_seconds": 4.25,
+            "failed": ["model.heron.fct_daily_ohlcv"],
+            "failed_total": 1,
+        },
+    }
+    assert DBT not in json.dumps(parsed)
+    no_build = parse_dbt_result(_dbt_line(job_id, build=None), job_id, DBT_REDACTOR)
+    assert no_build == {"status": "failed", "error": "dbt_failed", "build": None}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"job_run_id": str(UUID(int=7))},
+        {"status": "maybe"},
+        {"status": "success", "build": None},
+        {"build_counts": {"success": -1}},
+        {"build_counts": {"message text": 1}},
+        {"build_failed": [f"model.heron.x password={DBT}"]},
+        {"build_failed": [f"model.heron.m{n}" for n in range(51)]},
+        {"build_elapsed_seconds": "fast"},
+        {"build_failed": ["fct_daily_ohlcv"]},  # no resource type and package
+        {"build_failed": ["macro.heron.x"]},  # not a buildable resource type
+        {"error": "Has Spaces"},
+    ],
+)
+def test_invalid_dbt_results_are_refused(changes) -> None:
+    job_id = uuid4()
+    assert parse_dbt_result(_dbt_line(job_id, **changes), job_id, DBT_REDACTOR) is None
+
+
+def test_dbt_result_refuses_infinite_elapsed_time() -> None:
+    job_id = uuid4()
+    line = _dbt_line(job_id).replace('"elapsed_seconds": 4.25', '"elapsed_seconds": 1e999')
+    assert "1e999" in line
+    assert parse_dbt_result(line, job_id, DBT_REDACTOR) is None
+
+
+def test_dbt_result_drops_failed_ids_holding_a_secret() -> None:
+    job_id = uuid4()
+    leaked = f"model.heron.{DBT}"
+    line = _dbt_line(job_id, build_failed=["model.heron.ok", leaked], build_failed_total=2)
+    parsed = parse_dbt_result(line, job_id, DBT_REDACTOR)
+    assert parsed["build"]["failed"] == ["model.heron.ok"]
+    assert parsed["build"]["failed_total"] == 2
+    assert DBT not in json.dumps(parsed)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"HOME": "/app"},
+        {"XDG_CACHE_HOME": "/app"},
+        {"DB_HOST": "elsewhere"},
+        {"DB_NAME": "postgres"},
+    ],
+)
+def test_validator_pins_fixed_environment_values(change) -> None:
+    job_id = uuid4()
+    for spec, job_type in ((_spec(job_id), "ingest"), (_dbt_spec(job_id), "dbt")):
+        if set(change) - set(spec.create["environment"]):
+            continue  # XDG_CACHE_HOME is not in a dbt environment
+        env = {**spec.create["environment"], **change}
+        with pytest.raises(LaunchSpecError):
+            validate_launch_spec(
+                _mutate(spec, environment=env), SETTINGS, PROJECT, NETWORKS, job_id, job_type
+            )
+
+
+def test_vendor_key_is_refused_in_a_yahoo_environment_under_any_name() -> None:
+    job_id = uuid4()
+    spec = _spec(job_id, SourceName.YAHOO_FINANCE)
+    env = {**spec.create["environment"], "HERON_LOOKBACK_DAYS": VENDOR}
+    with pytest.raises(LaunchSpecError):
+        _validate(_mutate(spec, environment=env), job_id)
+
+
 # --- Log capture and the result line -----------------------------------------------
 
 redactor = Redactor([INGEST, VENDOR])
@@ -311,6 +534,36 @@ def test_result_parsing_keeps_only_the_contract() -> None:
     secret_symbol["assets"][0]["symbol"] = f"x {VENDOR}"
     cleaned = parse_result(json.dumps(secret_symbol), job_id, redactor)
     assert VENDOR not in json.dumps(cleaned)
+
+
+def test_result_parsing_keeps_catalogue_outcomes() -> None:
+    job_id = uuid4()
+    body = json.loads(_result(job_id))
+    body["assets"] = []
+    body["catalogues"] = [
+        {"table": "coingecko_coins", "status": "loaded", "rows": 17000, "extra": "x"},
+        {"table": "coingecko_asset_platforms", "status": "failed", "error": "rate_limited"},
+    ]
+    parsed = parse_result(json.dumps(body), job_id, redactor)
+    assert parsed["catalogues"] == [
+        {
+            "table": "coingecko_coins",
+            "status": "loaded",
+            "rows": 17000,
+            "nul_stripped": 0,
+            "error": None,
+        },
+        {
+            "table": "coingecko_asset_platforms",
+            "status": "failed",
+            "rows": 0,
+            "nul_stripped": 0,
+            "error": "rate_limited",
+        },
+    ]
+    assert parse_result(_result(job_id), job_id, redactor)["catalogues"] == []
+    body["catalogues"][0]["status"] = "unknown"
+    assert parse_result(json.dumps(body), job_id, redactor) is None
 
 
 @pytest.mark.parametrize(
@@ -472,6 +725,7 @@ class FakeStore:
         job_id = uuid4()
         self.jobs[job_id] = {
             "source": source,
+            "job_type": "ingest",
             "status": "PENDING",
             "started_at": None,
             "days": days,
@@ -480,8 +734,41 @@ class FakeStore:
 
     async def mark_running(self, job_id, started_at, name) -> None:
         job = self.jobs[job_id]
-        if job["status"] == "PENDING":
-            job.update(status="RUNNING", started_at=job["started_at"] or started_at, name=name)
+        if job["status"] in {"PENDING", "RUNNING"}:
+            job.update(
+                status="RUNNING",
+                started_at=job["started_at"] or started_at,
+                name=job.get("name") or name,
+            )
+
+    def _dbt(self, status: str) -> list[UUID]:
+        return [i for i, j in self.jobs.items() if j["job_type"] == "dbt" and j["status"] == status]
+
+    async def enqueue_dbt(self, trigger_type, triggered_by) -> Enqueued:
+        return self._enqueue({"user_id": str(triggered_by)}, trigger_type, triggered_by)
+
+    def _enqueue(self, requester, trigger_type, triggered_by) -> Enqueued:
+        for job_id in self._dbt("PENDING"):
+            self.jobs[job_id]["requested_by"].append(requester)
+            return Enqueued(job_id, coalesced=True)
+        job_id = uuid4()
+        self.jobs[job_id] = {
+            "source": None,
+            "job_type": "dbt",
+            "status": "PENDING",
+            "started_at": None,
+            "trigger_type": trigger_type,
+            "requested_by": [requester],
+        }
+        return Enqueued(job_id, coalesced=False)
+
+    async def claim_dbt(self) -> UUID | None:
+        if self._dbt("RUNNING"):
+            return None
+        for job_id in self._dbt("PENDING"):
+            self.jobs[job_id].update(status="RUNNING", started_at=T0)
+            return job_id
+        return None
 
     async def append_logs(self, job_id, lines) -> None:
         self.logs.setdefault(job_id, []).extend(lines)
@@ -490,10 +777,19 @@ class FakeStore:
         job = self.jobs[job_id]
         if job["status"] in {"PENDING", "RUNNING"}:
             job.update(status=status, reason=reason, exit_code=exit_code, metadata=metadata)
+            if job["job_type"] == "ingest" and status == "SUCCESS":
+                self._enqueue({"job_id": str(job_id)}, "dag", None)
 
     async def active(self) -> list[ActiveJob]:
         return [
-            ActiveJob(job_id, j["status"], j["started_at"], len(self.logs.get(job_id, [])))
+            ActiveJob(
+                job_id,
+                j["status"],
+                j["started_at"],
+                len(self.logs.get(job_id, [])),
+                j["job_type"],
+                j.get("name"),
+            )
             for job_id, j in self.jobs.items()
             if j["status"] in {"PENDING", "RUNNING"}
         ]
@@ -522,7 +818,7 @@ def _orchestrator(gateway=None, store=None, leader=True, clock=None, settings=SE
 
 async def _settle(orch: Orchestrator) -> None:
     for _ in range(50):
-        tasks = list(orch._monitors.values())
+        tasks = [*orch._monitors.values(), *orch._queue_checks]
         if not tasks:
             return
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -551,7 +847,7 @@ async def test_success_stores_logs_result_and_removes_the_container(caplog) -> N
     assert job["metadata"]["result"]["rows_written"] == 1
     assert job["name"] == f"heron-test-job-worker-{job_id}"
     assert gateway.connected == [("heron-test_egress", f"c-{job_id}")]
-    assert gateway.removed == [f"c-{job_id}"]
+    assert _ingest_removed(gateway, store) == [f"c-{job_id}"]
     stored = [line["line"] for line in store.logs[job_id]]
     assert INGEST not in "".join(stored)
     assert INGEST not in caplog.text and VENDOR not in caplog.text
@@ -566,6 +862,12 @@ def _fixed_id(store: FakeStore, job_id: UUID):
         return job_id
 
     return create
+
+
+def _ingest_removed(gateway: FakeGateway, store: FakeStore) -> list[str]:
+    """Removed ingestion containers; a successful ingestion also runs a dbt build."""
+    dbt = {f"c-{i}" for i, j in store.jobs.items() if j["job_type"] == "dbt"}
+    return [cid for cid in gateway.removed if cid not in dbt]
 
 
 def store_logs(gateway, job_id):
@@ -702,6 +1004,7 @@ def _orphan_job(store: FakeStore, status: str = "RUNNING", logged: int = 0) -> U
     job_id = uuid4()
     store.jobs[job_id] = {
         "source": SourceName.COINGECKO,
+        "job_type": "ingest",
         "status": status,
         "started_at": T0 if status == "RUNNING" else None,
         "days": 30,
@@ -757,7 +1060,9 @@ async def test_reconcile_reattaches_finalizes_and_fails_lost_jobs() -> None:
             CONTAINER_LOST,
         )
     assert orphan_cid in gateway.removed
-    assert gateway.containers == {}
+    # Only the dbt build queued by the ingestion successes may remain.
+    ingest_ids = {str(running), str(exited), str(pending_running)}
+    assert all(c.job_run_id not in ingest_ids for c in gateway.containers.values())
 
 
 async def test_reconcile_never_fails_a_job_on_a_docker_error() -> None:
@@ -828,7 +1133,7 @@ async def test_a_failed_finalize_keeps_the_container_for_reconciliation() -> Non
     await orch.tick()  # reconciliation was requested
     await _settle(orch)
     assert (store.jobs[job_id]["status"], store.jobs[job_id]["exit_code"]) == ("SUCCESS", 0)
-    assert gateway.removed == [f"c-{job_id}"]
+    assert _ingest_removed(gateway, store) == [f"c-{job_id}"]
 
 
 async def test_a_stream_cut_while_running_is_followed_again() -> None:
@@ -855,3 +1160,201 @@ async def test_validator_ties_vendor_url_variables_to_the_setting() -> None:
     spec = _spec(job_id, settings=allowed)
     with pytest.raises(LaunchSpecError):
         validate_launch_spec(spec, SETTINGS, PROJECT, NETWORKS, job_id)
+
+
+# --- The dbt queue (IP-0004 T-0009) ----------------------------------------------
+
+
+def _dbt_success(job_id: UUID) -> bytes:
+    body = {
+        "heron_result": 1,
+        "status": "success",
+        "job_run_id": str(job_id),
+        "error": None,
+        "build": {
+            "counts": {"success": 5, "pass": 9},
+            "nodes": 14,
+            "elapsed_seconds": 3.5,
+            "failed": [],
+            "failed_total": 0,
+        },
+    }
+    return json.dumps(body).encode() + b"\n"
+
+
+class DbtScripts(dict):
+    """Gives every dbt job a successful dbt result line, unless set otherwise."""
+
+    def get(self, key, default=None):
+        if key in self:
+            return self[key]
+        return Script([(STDOUT, _dbt_success(UUID(key)))])
+
+
+async def test_ingestion_success_queues_and_runs_one_dbt_build() -> None:
+    orch, gateway, store = _orchestrator()
+    gateway.scripts = DbtScripts()
+    await _ready(orch)
+    ingest_id = uuid4()
+    store.create = _fixed_id(store, ingest_id)
+    gateway.scripts[str(ingest_id)] = Script([(STDOUT, _result(ingest_id).encode() + b"\n")])
+    await orch.submit(SourceName.COINGECKO, "manual", None)
+    await _settle(orch)
+    [dbt_id] = [i for i, j in store.jobs.items() if j["job_type"] == "dbt"]
+    dbt = store.jobs[dbt_id]
+    assert (dbt["status"], dbt["trigger_type"]) == ("SUCCESS", "dag")
+    assert dbt["requested_by"] == [{"job_id": str(ingest_id)}]
+    assert dbt["metadata"]["result"]["build"]["counts"] == {"pass": 9, "success": 5}
+    created = gateway.created[-1]
+    assert created["command"] == ["python", "-m", "src.worker", "dbt"]
+    assert created["network"] == "heron-test_data"
+    assert ("heron-test_egress", f"c-{dbt_id}") not in gateway.connected
+    assert f"c-{dbt_id}" in gateway.removed
+
+
+async def test_a_failed_ingestion_queues_nothing() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    ingest_id = uuid4()
+    store.create = _fixed_id(store, ingest_id)
+    gateway.scripts[str(ingest_id)] = Script(
+        [(STDOUT, _result(ingest_id, status="failed").encode() + b"\n")], exit_code=1
+    )
+    await orch.submit(SourceName.COINGECKO, "manual", None)
+    await _settle(orch)
+    assert [j["job_type"] for j in store.jobs.values()] == ["ingest"]
+
+
+async def test_a_build_is_not_claimed_while_another_runs() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    running = store._enqueue({"user_id": "a"}, "manual", None).job_id
+    store.jobs[running].update(status="RUNNING", name="heron-test-job-worker-x")
+    queued = store._enqueue({"user_id": "b"}, "manual", None).job_id
+    assert await orch.check_dbt_queue() is None
+    assert store.jobs[queued]["status"] == "PENDING"
+    assert gateway.created == []
+
+
+async def test_reconciliation_leaves_a_queued_build_alone_on_every_pass() -> None:
+    orch, _, store = _orchestrator()
+    await _ready(orch)
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    for _ in range(3):  # D34: passes can repeat
+        assert await orch._reconcile()
+        assert store.jobs[queued]["status"] == "PENDING"
+
+
+async def test_after_a_restart_the_queued_build_is_launched() -> None:
+    store = FakeStore()
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    orch, gateway, store = _orchestrator(store=store)
+    gateway.scripts = DbtScripts()
+    await orch.tick()  # prepare, reconcile, then check the queue
+    await _settle(orch)
+    assert store.jobs[queued]["status"] == "SUCCESS"
+
+
+async def test_a_running_build_with_no_container_is_failed_and_not_retried() -> None:
+    store = FakeStore()
+    lost = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    store.jobs[lost].update(status="RUNNING", started_at=T0)
+    orch, gateway, store = _orchestrator(store=store)
+    await _ready(orch)
+    assert await orch.reconcile()
+    await _settle(orch)
+    assert (store.jobs[lost]["status"], store.jobs[lost]["reason"]) == ("FAILED", CONTAINER_LOST)
+    assert gateway.created == []  # never relaunched
+
+
+async def test_a_dbt_launch_failure_is_final_and_the_next_build_still_runs() -> None:
+    orch, gateway, store = _orchestrator()
+    gateway.scripts = DbtScripts()
+    await _ready(orch)
+    first = store._enqueue({"user_id": "a"}, "manual", None).job_id
+    original_create = gateway.create_container
+
+    def create_once_failing(kwargs: dict) -> str:
+        if kwargs["labels"]["heron.job_run_id"] == str(first):
+            # A build is queued while the first one launches, then Docker refuses.
+            store._enqueue({"user_id": "b"}, "manual", None)
+            raise RuntimeError(f"docker said no; {DBT}")
+        return original_create(kwargs)
+
+    gateway.create_container = create_once_failing
+    assert await orch.check_dbt_queue() == first
+    await _settle(orch)
+    assert (store.jobs[first]["status"], store.jobs[first]["reason"]) == ("FAILED", LAUNCH_FAILED)
+    [second] = [i for i, j in store.jobs.items() if j["job_type"] == "dbt" and i != first]
+    assert store.jobs[second]["status"] == "SUCCESS"  # launched after the failure
+
+
+async def test_a_queued_build_waits_while_docker_is_down() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    gateway.fail.add("ping")
+    assert await orch.check_dbt_queue() is None
+    assert store.jobs[queued]["status"] == "PENDING"
+
+
+async def test_manual_enqueue_needs_the_launcher() -> None:
+    orch, gateway, store = _orchestrator()
+    with pytest.raises(OrchestratorUnavailable):
+        await orch.enqueue_dbt(uuid4())
+    await _ready(orch)
+    gateway.scripts = DbtScripts()
+    first = await orch.enqueue_dbt(uuid4())
+    assert first.coalesced is False
+    await _settle(orch)
+    assert store.jobs[first.job_id]["status"] == "SUCCESS"
+
+
+async def test_a_dbt_worker_secret_in_its_result_never_reaches_the_job() -> None:
+    orch, gateway, store = _orchestrator()
+    await _ready(orch)
+    queued = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    line = json.loads(_dbt_success(queued))
+    line["build"]["failed"] = [f"model.heron.{DBT}"]
+    line["build"]["message"] = DBT
+    gateway.scripts[str(queued)] = Script(
+        [(STDERR, f"dbt says {DBT}\n".encode()), (STDOUT, json.dumps(line).encode() + b"\n")]
+    )
+    await orch.check_dbt_queue()
+    await _settle(orch)
+    job = store.jobs[queued]
+    assert job["status"] == "SUCCESS"
+    assert DBT not in json.dumps(job["metadata"])
+    assert DBT not in "".join(entry["line"] for entry in store.logs[queued])
+
+
+@pytest.mark.parametrize("state", ["running", "exited"])
+async def test_a_reattached_dbt_job_is_parsed_as_dbt(state) -> None:
+    store = FakeStore()
+    job_id = store._enqueue({"job_id": "x"}, "dag", None).job_id
+    name = f"heron-test-job-worker-{job_id}"
+    store.jobs[job_id].update(status="RUNNING", started_at=T0, name=name)
+    orch, gateway, store = _orchestrator(store=store)
+    await _ready(orch)
+    _container(gateway, job_id, state)
+    gateway.scripts[str(job_id)] = Script([(STDOUT, _dbt_success(job_id))])
+    assert await orch.reconcile()
+    await _settle(orch)
+    job = store.jobs[job_id]
+    assert (job["status"], job["reason"]) == ("SUCCESS", None)  # not invalid_result
+    assert job["metadata"]["result"]["build"]["nodes"] == 14
+
+
+async def test_no_queue_check_starts_after_stop() -> None:
+    orch, _, _ = _orchestrator()
+    await _ready(orch)
+    await orch.stop()
+    orch._schedule_queue_check()
+    assert orch._queue_checks == set()
+
+
+def test_dbt_result_accepts_every_worker_status_key() -> None:
+    job_id = uuid4()
+    counts = {"no-op": 1, "partial success": 1, "other": 1, "success": 2}
+    parsed = parse_dbt_result(_dbt_line(job_id, build_counts=counts), job_id, DBT_REDACTOR)
+    assert parsed is not None and parsed["build"]["counts"] == counts
