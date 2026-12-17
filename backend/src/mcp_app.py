@@ -5,6 +5,12 @@ request without a valid JWT or PAT gets ``401`` with ``WWW-Authenticate:
 Bearer`` and never reaches FastMCP. The verified ``CurrentUser`` travels to
 the tools in the request state. ``whoami`` reads no domain data.
 
+The market tools (IP-0005) read ``mart.*`` through ``MarketService`` on the
+``mcp_reader`` engine only (D8), so no tool can write. Their output schemas
+are the REST response models (D-k). A rule broken by the input, or an unknown
+symbol, is a ``ToolError`` with a fixed message; any other error reaches the
+client only as FastMCP's generic masked message.
+
 The guard also sets ``scope["user"]`` to the MCP SDK's ``AuthenticatedUser``
 with the ``auth.users`` id as principal. The SDK's session manager binds each
 MCP session to the principal that opened it and answers ``404 Session not
@@ -20,9 +26,12 @@ there.
 
 import logging
 import re
+from collections.abc import Awaitable
+from datetime import date
 
 from fastapi import Request
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
@@ -37,6 +46,14 @@ from src.core.auth import (
     authenticate,
     get_auth_store,
     get_settings,
+)
+from src.domains.market_service import InvalidInputError, MarketService, UnknownSymbolError
+from src.domains.models import (
+    AssetClass,
+    AssetList,
+    Comparison,
+    MarketSummaryList,
+    PriceHistory,
 )
 
 MCP_PATH = "/mcp"
@@ -85,6 +102,92 @@ async def whoami() -> WhoAmI:
     if not isinstance(user, CurrentUser):
         raise RuntimeError("no verified user on the request")
     return WhoAmI(id=str(user.id), email=user.email, role=user.role.value)
+
+
+def market_service() -> MarketService:
+    """The market service on the ``mcp_reader`` engine of the serving app.
+
+    Tool bodies reach the warehouse only through this accessor; unit tests
+    replace it with a service on fake repositories.
+    """
+    return MarketService.for_engine(get_http_request().app.state.databases.mcp_reader)
+
+
+async def _tool_call[T](result: Awaitable[T]) -> T:
+    try:
+        return await result
+    except (InvalidInputError, UnknownSymbolError) as exc:
+        # Fixed text; an unknown symbol is echoed only after normalization.
+        raise ToolError(str(exc)) from None
+
+
+_DATA_NOTE = (
+    " Prices are daily, for completed UTC days only (today appears after the next"
+    " warehouse build), in the asset's base currency. Each day's price comes from the"
+    " highest-priority source that has it. Returns are fractions (0.05 = +5%) on the"
+    " split- and dividend-adjusted close."
+)
+
+
+@mcp.tool
+async def list_tracked_assets(
+    asset_class: AssetClass | None = None, include_inactive: bool = False
+) -> AssetList:
+    """List the tracked assets in the warehouse: symbol, name, asset class
+    (crypto, equity, etf, commodity), base currency, whether it is active, and
+    its Yahoo Finance ticker and CoinGecko coin id. Only active assets unless
+    include_inactive is true. Use the symbols with the other tools."""
+    return await _tool_call(market_service().list_assets(asset_class, include_inactive))
+
+
+@mcp.tool(
+    description=(
+        "Daily price history of one active asset: open, high, low, raw close, adjusted"
+        " close and volume per day, with the source of each day. start_date and end_date"
+        " (YYYY-MM-DD, both included) are optional; the default is the last 90 days up to"
+        " the latest price, and a request covers at most 1,830 days. An unknown or"
+        " inactive symbol is an error; an active asset without prices returns an empty"
+        " list." + _DATA_NOTE
+    )
+)
+async def get_price_history(
+    symbol: str, start_date: date | None = None, end_date: date | None = None
+) -> PriceHistory:
+    return await _tool_call(market_service().price_history(symbol, start_date, end_date))
+
+
+@mcp.tool(
+    description=(
+        "Market summary per active asset: last price date, raw and adjusted last close,"
+        " its source, days since the last price (a freshness signal), returns over 1, 7,"
+        " 30 and 90 days and year to date, 30-day annualized volatility (365 days for"
+        " crypto, 252 otherwise; null with under 10 returns), 52-week high and low of the"
+        " adjusted close, and 30-day average volume. Pass up to 50 symbols, an"
+        " asset_class, or nothing for every active asset. Values are null when the"
+        " history is too short." + _DATA_NOTE
+    )
+)
+async def get_market_summary(
+    symbols: list[str] | None = None, asset_class: AssetClass | None = None
+) -> MarketSummaryList:
+    return await _tool_call(market_service().market_summary(symbols, asset_class))
+
+
+@mcp.tool(
+    description=(
+        "Compare 2 to 10 active assets over a date window (same date rules as"
+        " get_price_history; the default window ends at the latest price of any of them)."
+        " Per symbol: first and last adjusted close, total return, annualized volatility"
+        " and max drawdown (<= 0) from its own days. Pairwise Pearson correlations of log"
+        " returns use only dates every symbol shares, so crypto and equities compare on"
+        " trading days; null with under 10 shared returns. The rebased series sets each"
+        " symbol to 100 on the first shared date." + _DATA_NOTE
+    )
+)
+async def compare_assets(
+    symbols: list[str], start_date: date | None = None, end_date: date | None = None
+) -> Comparison:
+    return await _tool_call(market_service().compare(symbols, start_date, end_date))
 
 
 class BearerGuard:
