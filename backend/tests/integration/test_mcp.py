@@ -162,7 +162,13 @@ class Mcp:
     async def whoami(self, token: str) -> dict:
         async with self.mcp_client(token) as client:
             tools = await client.list_tools()
-            assert [tool.name for tool in tools] == ["whoami"]
+            assert {tool.name for tool in tools} == {
+                "whoami",
+                "list_tracked_assets",
+                "get_price_history",
+                "get_market_summary",
+                "compare_assets",
+            }
             result = await client.call_tool("whoami")
         assert result.is_error is False
         return result.structured_content

@@ -7,7 +7,9 @@ end-to-end integration test (T-0007).
 import io
 import json
 import logging
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -486,6 +488,16 @@ DBT_ENV = {
 SECRET_MESSAGE = f"relation failed: password={DBT_PASSWORD} select from raw.x"
 
 
+def _source(unique_id: str, status: str) -> dict:
+    return {
+        "unique_id": unique_id,
+        "status": status,
+        "max_loaded_at": "2026-01-01T00:00:00Z",
+        "criteria": {"warn_after": {"count": 36, "period": "hour"}},
+        "error": SECRET_MESSAGE,
+    }
+
+
 def _node(unique_id: str, status: str) -> dict:
     return {
         "unique_id": unique_id,
@@ -521,17 +533,40 @@ def dbt_env(monkeypatch: pytest.MonkeyPatch, tmp_path):
 
 
 class FakeDbt:
-    """Stands in for the dbt process: writes run_results.json, returns an exit code."""
+    """Stands in for the dbt process.
 
-    def __init__(self, target, exit_code: int, nodes: list[dict] | None, elapsed=12.3456):
+    ``dbt build`` writes run_results.json and returns ``exit_code``; ``dbt source
+    freshness`` writes ``sources`` (when not None) to its ``--output`` path and
+    returns ``freshness_exit``.
+    """
+
+    def __init__(
+        self,
+        target,
+        exit_code: int,
+        nodes: list[dict] | None,
+        elapsed=12.3456,
+        sources: list[dict] | None = None,
+        freshness_exit: int = 0,
+    ):
         self.target = target
         self.exit_code = exit_code
         self.nodes = nodes
         self.elapsed = elapsed
+        self.sources = sources
+        self.freshness_exit = freshness_exit
         self.calls: list[tuple[list[str], dict[str, str]]] = []
+        self.timeouts: list[float | None] = []
 
-    def __call__(self, argv: list[str], env: dict[str, str]) -> int:
+    def __call__(self, argv: list[str], env: dict[str, str], timeout: float | None = None) -> int:
         self.calls.append((argv, env))
+        self.timeouts.append(timeout)
+        if argv[1:3] == ["source", "freshness"]:
+            if self.sources is not None:
+                output = Path(argv[argv.index("--output") + 1])
+                body = {"results": self.sources, "elapsed_time": 1.0}
+                output.write_text(json.dumps(body))
+            return self.freshness_exit
         if self.nodes is not None:
             body = {"results": self.nodes, "elapsed_time": self.elapsed, "args": {"x": 1}}
             (self.target / "run_results.json").write_text(json.dumps(body))
@@ -550,7 +585,8 @@ def _run_dbt_main(monkeypatch, runner) -> tuple[int, dict]:
 def test_dbt_success_reports_counts_and_exits_zero(dbt_env, monkeypatch) -> None:
     target = dbt_env()
     nodes = [_node("model.heron.a", "success"), _node("test.heron.t", "pass")]
-    runner = FakeDbt(target, 0, nodes)
+    sources = [_source("source.heron.raw.yahoo_finance_ohlcv", "pass")]
+    runner = FakeDbt(target, 0, nodes, sources=sources)
     code, result = _run_dbt_main(monkeypatch, runner)
     assert code == 0
     assert result == {
@@ -565,10 +601,24 @@ def test_dbt_success_reports_counts_and_exits_zero(dbt_env, monkeypatch) -> None
             "failed": [],
             "failed_total": 0,
         },
+        "freshness": {"status": "checked", "counts": {"pass": 1}, "stale": []},
     }
-    [(argv, env)] = runner.calls
+    [(argv, env), (fresh_argv, fresh_env)] = runner.calls
     assert argv[1:] == ["build", "--project-dir", str(worker.PROJECT_DIR), "--log-format", "text"]
-    assert "--debug" not in argv and "--log-level" not in argv
+    assert fresh_argv[1:] == [
+        "source",
+        "freshness",
+        "--project-dir",
+        str(worker.PROJECT_DIR),
+        "--log-format",
+        "text",
+        "--output",
+        str(target / "sources.json"),
+    ]
+    assert fresh_env == env
+    assert runner.timeouts == [None, worker.FRESHNESS_TIMEOUT_SECONDS]
+    for call in (argv, fresh_argv):
+        assert "--debug" not in call and "--log-level" not in call
     assert env["DBT_ENV_SECRET_TRANSFORMER_PASSWORD"] == DBT_PASSWORD
     assert env["DBT_TARGET_PATH"] == str(target)
     assert not {k for k in env if "INGEST" in k or "COINGECKO" in k}
@@ -594,6 +644,118 @@ def test_dbt_failing_build_lists_failed_nodes(dbt_env, monkeypatch, caplog) -> N
     for leak in (DBT_PASSWORD, "relation failed", "select", "drop table"):
         assert leak not in text
     assert DBT_PASSWORD not in caplog.text
+
+
+def test_dbt_failed_build_runs_no_freshness_check(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    runner = FakeDbt(target, 1, [_node("model.heron.broken", "error")], sources=[])
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["freshness"]) == (1, None)
+    assert [argv[1] for argv, _ in runner.calls] == ["build"]
+
+
+def test_dbt_stale_sources_warn_and_the_build_still_succeeds(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    sources = [
+        _source("source.heron.raw.yahoo_finance_ohlcv", "warn"),
+        _source("source.heron.raw.coingecko_coins", "pass"),
+        _source("source.heron.raw.coingecko_asset_platforms", "runtime error"),
+        _source("source.heron.raw.x", "brand new status"),
+        _source("not a; unique id", "warn"),  # wrong shape: counted, not listed
+        _source("model.heron.not_a_source", "warn"),  # not a source id: not listed
+    ]
+    nodes = [_node("model.heron.a", "success")]
+    code, result = _run_dbt_main(monkeypatch, FakeDbt(target, 0, nodes, sources=sources))
+    assert (code, result["status"], result["error"]) == (0, "success", None)
+    assert result["freshness"] == {
+        "status": "checked",
+        "counts": {"other": 1, "pass": 1, "runtime error": 1, "warn": 3},
+        "stale": [
+            "source.heron.raw.yahoo_finance_ohlcv",
+            "source.heron.raw.coingecko_asset_platforms",
+            "source.heron.raw.x",
+        ],
+    }
+    text = json.dumps(result)
+    for leak in (DBT_PASSWORD, SECRET_MESSAGE, "max_loaded_at"):
+        assert leak not in text
+
+
+def test_dbt_stale_ids_are_capped_at_fifty(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    sources = [_source(f"source.heron.raw.t{n}", "warn") for n in range(80)]
+    nodes = [_node("model.heron.a", "success")]
+    _, result = _run_dbt_main(monkeypatch, FakeDbt(target, 0, nodes, sources=sources))
+    assert result["freshness"]["counts"] == {"warn": 80}
+    assert len(result["freshness"]["stale"]) == 50
+
+
+@pytest.mark.parametrize("freshness_exit", [0, 1, 2])
+def test_dbt_freshness_without_output_is_unavailable(dbt_env, monkeypatch, freshness_exit) -> None:
+    target = dbt_env()
+    (target / "sources.json").write_text('{"results": []}')  # stale: must not be read
+    nodes = [_node("model.heron.a", "success")]
+    runner = FakeDbt(target, 0, nodes, sources=None, freshness_exit=freshness_exit)
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["status"]) == (0, "success")
+    assert result["freshness"] == {"status": "unavailable"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "{not json",
+        '{"results": "x"}',
+        '{"results": [1]}',
+        '{"results": [{"status": [], "unique_id": "source.heron.raw.a"}]}',  # unhashable
+        "[" * 100_000 + "]" * 100_000,  # too deep for the JSON parser
+    ],
+)
+def test_dbt_unreadable_freshness_is_unavailable(dbt_env, monkeypatch, body) -> None:
+    target = dbt_env()
+    nodes = [_node("model.heron.a", "success")]
+    build = FakeDbt(target, 0, nodes)
+
+    def runner(argv, env, timeout=None) -> int:
+        if argv[1] == "source":
+            Path(argv[argv.index("--output") + 1]).write_text(body)
+            return 0
+        return build(argv, env)
+
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["freshness"]) == (0, {"status": "unavailable"})
+
+
+def test_dbt_freshness_crash_keeps_the_build_success(dbt_env, monkeypatch, caplog) -> None:
+    target = dbt_env()
+    build = FakeDbt(target, 0, [_node("model.heron.a", "success")])
+
+    def runner(argv, env, timeout=None) -> int:
+        if argv[1] == "source":
+            raise OSError(f"exec failed {DBT_PASSWORD}")
+        return build(argv, env)
+
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["status"], result["freshness"]) == (
+        0,
+        "success",
+        {"status": "unavailable"},
+    )
+    assert DBT_PASSWORD not in caplog.text
+
+
+def test_dbt_freshness_timeout_keeps_the_build_success(dbt_env, monkeypatch) -> None:
+    target = dbt_env()
+    build = FakeDbt(target, 0, [_node("model.heron.a", "success")])
+
+    def runner(argv, env, timeout=None) -> int:
+        if argv[1] == "source":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return build(argv, env)
+
+    code, result = _run_dbt_main(monkeypatch, runner)
+    assert (code, result["status"]) == (0, "success")
+    assert result["freshness"] == {"status": "unavailable"}
 
 
 def test_dbt_failed_ids_are_capped_at_fifty(dbt_env, monkeypatch) -> None:

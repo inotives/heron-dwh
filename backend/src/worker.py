@@ -1,6 +1,7 @@
 """Ephemeral worker entrypoint: ``python -m src.worker ingest|dbt`` (spec 6, D17).
 
-``dbt`` (IP-0004) runs one ``dbt build`` as ``dbt_transformer``; see
+``dbt`` (IP-0004) runs one ``dbt build`` as ``dbt_transformer`` and, after a
+successful build, ``dbt source freshness`` (IP-0005, warn only); see
 ``run_dbt``. The rest of this text describes ``ingest``.
 
 The orchestrator starts this in a worker container with an explicit
@@ -43,7 +44,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, TextIO
+from typing import Any, Final, Protocol, TextIO
 from uuid import UUID
 
 from pydantic import Field, SecretStr, ValidationError, field_validator
@@ -409,6 +410,12 @@ DBT_STATUSES: Final = frozenset(
     }
 )
 FAILED_STATUSES: Final = frozenset({"error", "fail", "runtime error", "partial success"})
+# `dbt source freshness` statuses; anything else counts as "other" (IP-0005 D-e).
+FRESHNESS_STATUSES: Final = frozenset({"pass", "warn", "error", "runtime error"})
+FRESHNESS_UNAVAILABLE: Final = {"status": "unavailable"}
+# A hung freshness check must end before the job timeout turns a successful
+# build into a FAILED job; a check that runs out of time is "unavailable".
+FRESHNESS_TIMEOUT_SECONDS: Final = 120.0
 # A dbt unique_id: resource type, package and dotted names. Never message text.
 UNIQUE_ID: Final = re.compile(
     r"(?:model|test|seed|snapshot|source|unit_test|operation|analysis|exposure|metric"
@@ -445,6 +452,8 @@ class DbtResult:
     status: str = "failed"
     error: str | None = None
     build: dict[str, Any] | None = None
+    # Only after a successful build; never changes the status (IP-0005 D-e).
+    freshness: dict[str, Any] | None = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -454,6 +463,7 @@ class DbtResult:
                 "job_run_id": self.job_run_id,
                 "error": self.error,
                 "build": self.build,
+                "freshness": self.freshness,
             },
             separators=(",", ":"),
             allow_nan=False,
@@ -503,11 +513,51 @@ def summarize_run_results(path: Path) -> dict[str, Any] | None:
     }
 
 
-DbtRunner = Callable[[list[str], dict[str, str]], int]
+def summarize_freshness(path: Path) -> dict[str, Any]:
+    """Counts per status and up to 50 non-passing source ids from sources.json.
+
+    Never dbt messages or timings that could carry text. An unreadable or
+    malformed file gives ``{"status": "unavailable"}``.
+    """
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return dict(FRESHNESS_UNAVAILABLE)
+    results = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(results, list):
+        return dict(FRESHNESS_UNAVAILABLE)
+    counts: dict[str, int] = {}
+    stale: list[str] = []
+    for source in results:
+        if not isinstance(source, dict):
+            return dict(FRESHNESS_UNAVAILABLE)
+        status = source.get("status")
+        key = status if status in FRESHNESS_STATUSES else "other"
+        counts[key] = counts.get(key, 0) + 1
+        unique_id = source.get("unique_id")
+        if (
+            key != "pass"
+            and len(stale) < MAX_FAILED_IDS
+            and isinstance(unique_id, str)
+            and unique_id.startswith("source.")
+            and UNIQUE_ID.fullmatch(unique_id)
+        ):
+            stale.append(unique_id)
+    return {"status": "checked", "counts": dict(sorted(counts.items())), "stale": stale}
 
 
-def _run_dbt_process(argv: list[str], env: dict[str, str]) -> int:
-    """Run dbt with its output on stderr, so stdout keeps only the result line."""
+class DbtRunner(Protocol):
+    def __call__(
+        self, argv: list[str], env: dict[str, str], timeout: float | None = None
+    ) -> int: ...
+
+
+def _run_dbt_process(argv: list[str], env: dict[str, str], timeout: float | None = None) -> int:
+    """Run dbt with its output on stderr, so stdout keeps only the result line.
+
+    With a ``timeout`` the process is killed when it runs out and
+    ``subprocess.TimeoutExpired`` is raised.
+    """
     completed = subprocess.run(  # noqa: S603 - fixed argv, the image's own dbt
         argv,
         cwd=PROJECT_DIR,
@@ -516,6 +566,7 @@ def _run_dbt_process(argv: list[str], env: dict[str, str]) -> int:
         stdout=sys.stderr.fileno(),
         stderr=sys.stderr.fileno(),
         check=False,
+        timeout=timeout,
     )
     return completed.returncode
 
@@ -541,14 +592,8 @@ def run_dbt(settings: DbtSettings, runner: DbtRunner = _run_dbt_process) -> DbtR
         "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
         "DBT_USE_COLORS": "false",
     }
-    argv = [
-        str(Path(sys.executable).parent / "dbt"),
-        "build",
-        "--project-dir",
-        str(PROJECT_DIR),
-        "--log-format",
-        "text",
-    ]
+    dbt = str(Path(sys.executable).parent / "dbt")
+    argv = [dbt, "build", "--project-dir", str(PROJECT_DIR), "--log-format", "text"]
     logger.info("dbt build: starting")
     exit_code = runner(argv, env)
     result.build = summarize_run_results(run_results)
@@ -559,7 +604,43 @@ def run_dbt(settings: DbtSettings, runner: DbtRunner = _run_dbt_process) -> DbtR
     else:
         result.error = DBT_FAILED if exit_code == 1 else DBT_ERROR
     logger.info("dbt build: exit code %d, status %s", exit_code, result.status)
+    if result.status == "success":
+        result.freshness = check_freshness(settings, env, runner)
     return result
+
+
+def check_freshness(settings: DbtSettings, env: dict[str, str], runner: DbtRunner) -> dict:
+    """Run ``dbt source freshness`` after a build; warn only (IP-0005 D-e).
+
+    Its exit code and any error never change the job status: a stale source is
+    reported as ``warn``, and a run that fails or leaves no readable output is
+    ``{"status": "unavailable"}``.
+    """
+    output = Path(settings.dbt_target_path) / "sources.json"
+    argv = [
+        str(Path(sys.executable).parent / "dbt"),
+        "source",
+        "freshness",
+        "--project-dir",
+        str(PROJECT_DIR),
+        "--log-format",
+        "text",
+        "--output",
+        str(output),
+    ]
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            output.unlink()  # never report an earlier check
+        logger.info("dbt source freshness: starting")
+        exit_code = runner(argv, env, timeout=FRESHNESS_TIMEOUT_SECONDS)
+        freshness = summarize_freshness(output)
+    except Exception as exc:
+        # Anything here, a timeout or a malformed report included, must not
+        # reach main_dbt and fail a successful build.
+        logger.warning("dbt source freshness: could not run (%s)", type(exc).__name__)
+        return dict(FRESHNESS_UNAVAILABLE)
+    logger.info("dbt source freshness: exit code %d, %s", exit_code, freshness["status"])
+    return freshness
 
 
 def main_dbt(out: TextIO, runner: DbtRunner = _run_dbt_process) -> int:

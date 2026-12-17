@@ -22,3 +22,91 @@ models:
         data_tests: [not_null]
       - name: close
         data_tests: [not_null]
+
+  - name: fct_daily_prices
+    description: >
+      One price per tracked asset and completed UTC day, from the source with
+      the lowest active mapping priority that has the day (IP-0005 D-b).
+      open, high, low, close and adj_close are the source's values (Yahoo's
+      close is split-adjusted; adj_close also adjusts for dividends);
+      adjusted_close is adj_close, else close, and is the basis of every
+      return and risk figure (D-n, D47). Days from older ingestion batches
+      keep the adjustment basis of their batch (D47 known limit, BL-0018).
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [asset_id, price_date]
+    columns:
+      - name: asset_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_assets')
+                field: asset_id
+      - name: price_date
+        data_tests: [not_null]
+      - name: close
+        data_tests: [not_null]
+      - name: adjusted_close
+        data_tests: [not_null]
+      - name: source_name
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [coingecko, yahoo_finance]
+      - name: source_priority
+        description: Priority of the winning source's mapping (lowest wins).
+      - name: source_count
+        description: How many sources with an active mapping had the day.
+
+  - name: obt_agent_market_summary
+    description: >
+      One row per active tracked asset: latest price (raw close and adjusted
+      close, with its date and source), returns over 1, 7, 30 and 90 days and
+      year to date as fractions, 30-day annualized volatility, 52-week high
+      and low and 30-day average volume, all on adjusted_close (IP-0005 D-d,
+      D-g, D-n). Columns are null when the history is too short.
+    columns:
+      - name: asset_id
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_assets')
+                field: asset_id
+      - name: symbol
+        data_tests: [unique, not_null]
+
+unit_tests:
+  - name: market_summary_returns_range_and_volume
+    description: >
+      Return bases are the latest price on or before each target date, YTD
+      uses the last price of the previous year, returns use adjusted_close
+      (the fixture's close and adj_close differ 10x on the last day), the 52-week range and 30-day
+      volume use their windows, short history gives null volatility, an
+      active asset without prices has nulls, and an inactive asset has no row.
+      Expected numbers are written at the scale Postgres returns, because the
+      unit test compares them as text.
+    model: obt_agent_market_summary
+    given:
+      - input: ref('dim_assets')
+        rows:
+          - {asset_id: "00000000-0000-0000-0000-000000000001", symbol: SPLT, name: Split Co, asset_class: equity, base_currency: USD, is_active: true}
+          - {asset_id: "00000000-0000-0000-0000-000000000002", symbol: NONE, name: No Prices, asset_class: crypto, base_currency: USD, is_active: true}
+          - {asset_id: "00000000-0000-0000-0000-000000000003", symbol: GONE, name: Inactive, asset_class: equity, base_currency: USD, is_active: false}
+      - input: ref('fct_daily_prices')
+        rows:
+          - {asset_id: "00000000-0000-0000-0000-000000000001", price_date: "2025-10-01", close: 55, adjusted_close: 55, volume: 1000, source_name: yahoo_finance}
+          - {asset_id: "00000000-0000-0000-0000-000000000001", price_date: "2025-12-05", close: 88, adjusted_close: 88, volume: 500, source_name: yahoo_finance}
+          - {asset_id: "00000000-0000-0000-0000-000000000001", price_date: "2025-12-31", close: 80, adjusted_close: 80, volume: 40, source_name: yahoo_finance}
+          - {asset_id: "00000000-0000-0000-0000-000000000001", price_date: "2026-01-03", close: 50, adjusted_close: 50, volume: 30, source_name: yahoo_finance}
+          - {asset_id: "00000000-0000-0000-0000-000000000001", price_date: "2026-01-09", close: 100, adjusted_close: 100, volume: 20, source_name: yahoo_finance}
+          - {asset_id: "00000000-0000-0000-0000-000000000001", price_date: "2026-01-10", close: 11, adjusted_close: 110, volume: 10, source_name: yahoo_finance}
+          - {asset_id: "00000000-0000-0000-0000-000000000003", price_date: "2026-01-10", close: 5, adjusted_close: 5, volume: 1, source_name: yahoo_finance}
+    expect:
+      rows:
+        - {asset_id: "00000000-0000-0000-0000-000000000001", symbol: SPLT, last_price_date: "2026-01-10", last_close: 11, last_adjusted_close: 110, last_source_name: yahoo_finance, return_1d: "0.1000000000000000", return_7d: "1.2000000000000000", return_30d: "0.2500000000000000", return_90d: "1.0000000000000000", return_ytd: "0.3750000000000000", volatility_30d: null, high_52w: "110.00000000", low_52w: "50.00000000", avg_volume_30d: "25.0000000000000000"}
+        - {asset_id: "00000000-0000-0000-0000-000000000002", symbol: NONE, last_price_date: null, last_close: null, last_adjusted_close: null, last_source_name: null, return_1d: null, return_7d: null, return_30d: null, return_90d: null, return_ytd: null, volatility_30d: null, high_52w: null, low_52w: null, avg_volume_30d: null}

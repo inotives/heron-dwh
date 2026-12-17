@@ -1,0 +1,27 @@
+version: 2
+
+models:
+  - name: dim_dates
+    description: >
+      One row per calendar day from 2000-01-01 to the current UTC date at
+      build time. day_of_week is ISO (Monday 1, Sunday 7).
+    columns:
+      - name: date_day
+        data_tests: [unique, not_null]
+      - name: is_weekend
+        data_tests: [not_null]
+
+  - name: dim_sources
+    description: >
+      Every data source with its display name, type, and whether it is
+      best-effort (D13).
+    columns:
+      - name: source_name
+        data_tests:
+          - unique
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [coingecko, yahoo_finance]
+      - name: is_best_effort
+        data_tests: [not_null]

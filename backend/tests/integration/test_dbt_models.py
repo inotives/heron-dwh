@@ -35,7 +35,18 @@ from tests.integration.conftest import ComposeStack
 
 pytestmark = pytest.mark.integration
 
-MARTS = ("dim_assets", "dim_coingecko_coins", "dim_coingecko_asset_platforms", "fct_daily_ohlcv")
+MARTS = (
+    "dim_assets",
+    "dim_coingecko_coins",
+    "dim_coingecko_asset_platforms",
+    "fct_daily_ohlcv",
+    # IP-0005
+    "dim_dates",
+    "dim_sources",
+    "fct_daily_prices",
+    "obt_agent_market_summary",
+    "snp_asset_metadata",
+)
 TODAY = datetime.now(UTC).date()
 
 
@@ -348,6 +359,11 @@ def test_marts_have_their_unique_indexes(stack, built) -> None:
         ("dim_coingecko_coins", "coin_id)"),
         ("dim_coingecko_asset_platforms", "platform_id)"),
         ("fct_daily_ohlcv", "asset_id, price_date)"),
+        ("dim_dates", "date_day)"),
+        ("dim_sources", "source_name)"),
+        ("fct_daily_prices", "asset_id, price_date)"),
+        ("obt_agent_market_summary", "asset_id)"),
+        ("obt_agent_market_summary", "symbol)"),
     } <= unique
 
 
@@ -365,8 +381,60 @@ def test_mcp_reader_reads_every_mart(stack, built, mart: str) -> None:
         "staging.stg_yahoo_finance__ohlcv",
         "staging.stg_coingecko__coins",
         "intermediate.int__asset_daily_ohlcv",
+        "intermediate.int__asset_daily_prices_by_source",
+        "intermediate.int__unified_asset_prices",
+        "staging.sources",
+        "config.tracked_assets",
+        "auth.users",
     ],
 )
 def test_mcp_reader_cannot_read_below_mart(stack, built, relation: str) -> None:
     with stack.connect("mcp_reader") as conn, pytest.raises(psycopg.errors.InsufficientPrivilege):
         conn.execute(f"SELECT 1 FROM {relation} LIMIT 1")  # noqa: S608
+
+
+def test_reference_marts_and_prices(stack, built) -> None:
+    """dim_dates spans 2000-01-01 to today (UTC); dim_sources lists both
+    sources; fct_daily_prices keeps the fct_daily_ohlcv days with
+    adjusted_close and its source (IP-0005)."""
+    [(first, last, days)] = _query(
+        stack, "SELECT min(date_day), max(date_day), count(*) FROM mart.dim_dates"
+    )
+    assert (first, last, days) == (date(2000, 1, 1), TODAY, (TODAY - date(2000, 1, 1)).days + 1)
+    sources = _query(
+        stack, "SELECT source_name, is_best_effort FROM mart.dim_sources ORDER BY source_name"
+    )
+    assert sources == [("coingecko", False), ("yahoo_finance", True)]
+    remapped = built["tracked"]["remapped"]
+    rows = _query(
+        stack,
+        "SELECT price_date, close, adjusted_close, source_name, source_count"
+        " FROM mart.fct_daily_prices WHERE asset_id = %s ORDER BY price_date",
+        (remapped,),
+    )
+    assert rows == [
+        (
+            TODAY - timedelta(days=2),
+            Decimal("2.00000000"),
+            Decimal("2.00000000"),
+            "yahoo_finance",
+            1,
+        ),
+        (
+            TODAY - timedelta(days=1),
+            Decimal("1.00000000"),
+            Decimal("1.00000000"),
+            "yahoo_finance",
+            1,
+        ),
+    ]
+
+
+def test_asset_metadata_snapshot_tracks_the_registry(stack, built) -> None:
+    remapped = built["tracked"]["remapped"]
+    rows = _query(
+        stack,
+        "SELECT symbol, is_active, dbt_valid_to FROM mart.snp_asset_metadata WHERE id = %s",
+        (remapped,),
+    )
+    assert rows == [(f"{built['tag']}A", True, None)]

@@ -1,6 +1,9 @@
 # Raw landing tables (spec 5.2), written only by ingestion workers as
 # ingest_writer and read by dbt_transformer (D17, D19). Staging models select
 # from these through source('raw', ...); nothing else reads raw.
+# Freshness (IP-0005 D-e) warns only, never errors: the dbt worker runs
+# `dbt source freshness` after a build and reports the counts; Yahoo is
+# best-effort (D13) and the schedule is off by default (D30).
 version: 2
 
 sources:
@@ -10,7 +13,19 @@ sources:
     tables:
       - name: coingecko_coins
         description: GET /coins/list?include_platform=true, one snapshot per coingecko run.
+        config:
+          loaded_at_field: ingested_at
+          freshness:
+            warn_after: {count: 36, period: hour}
       - name: coingecko_asset_platforms
         description: GET /asset_platforms, one snapshot per coingecko run.
+        config:
+          loaded_at_field: ingested_at
+          freshness:
+            warn_after: {count: 36, period: hour}
       - name: yahoo_finance_ohlcv
         description: Daily OHLCV history, one row per tracked asset per yahoo_finance run.
+        config:
+          loaded_at_field: ingested_at
+          freshness:
+            warn_after: {count: 36, period: hour}

@@ -21,6 +21,7 @@ from src.core.security import (
     PasswordPolicyError,
     validate_new_password,
 )
+from src.domains.market_service import MarketService
 
 LOCAL_PROVIDER: Final = "local"
 
@@ -39,11 +40,17 @@ def get_app_writer(request: Request) -> AsyncEngine:
     return request.app.state.databases.app_writer
 
 
+def get_market_service(request: Request) -> MarketService:
+    """The market service on the ``mcp_reader`` engine: all domain reads (D8)."""
+    return MarketService.for_engine(request.app.state.databases.mcp_reader)
+
+
 def get_login_limiter(request: Request) -> LoginLimiter:
     return request.app.state.login_limiter
 
 
 AppWriter = Annotated[AsyncEngine, Depends(get_app_writer)]
+Market = Annotated[MarketService, Depends(get_market_service)]
 
 
 def not_found() -> HTTPException:

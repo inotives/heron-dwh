@@ -393,10 +393,69 @@ def test_dbt_result_keeps_only_the_contract() -> None:
             "failed": ["model.heron.fct_daily_ohlcv"],
             "failed_total": 1,
         },
+        "freshness": None,
     }
     assert DBT not in json.dumps(parsed)
     no_build = parse_dbt_result(_dbt_line(job_id, build=None), job_id, DBT_REDACTOR)
-    assert no_build == {"status": "failed", "error": "dbt_failed", "build": None}
+    assert no_build == {
+        "status": "failed",
+        "error": "dbt_failed",
+        "build": None,
+        "freshness": None,
+    }
+
+
+def test_dbt_result_keeps_the_freshness_counts_and_source_ids() -> None:
+    job_id = uuid4()
+    freshness = {
+        "status": "checked",
+        "counts": {"warn": 1, "pass": 2},
+        "stale": ["source.heron.raw.yahoo_finance_ohlcv"],
+        "message": f"password={DBT}",
+    }
+    line = _dbt_line(job_id, status="success", error=None, freshness=freshness)
+    parsed = parse_dbt_result(line, job_id, DBT_REDACTOR)
+    assert parsed["status"] == "success"
+    assert parsed["freshness"] == {
+        "status": "checked",
+        "counts": {"pass": 2, "warn": 1},
+        "stale": ["source.heron.raw.yahoo_finance_ohlcv"],
+    }
+    assert DBT not in json.dumps(parsed)
+
+
+@pytest.mark.parametrize(
+    "freshness",
+    [
+        "stale",
+        {"status": "unavailable"},
+        {"status": "checked", "counts": {"warn": -1}, "stale": []},
+        {"status": "checked", "counts": {"message text": 1}, "stale": []},
+        {"status": "checked", "counts": {"warn": 1}, "stale": "x"},
+        {"status": "checked", "counts": {"warn": 1}, "stale": ["model.heron.not_a_source"]},
+        {"status": "checked", "counts": {"warn": 1}, "stale": ["source.heron.raw.a b"]},
+        {"status": "checked", "counts": {}, "stale": [f"source.heron.raw.t{n}" for n in range(51)]},
+        {"status": "checked", "counts": {"pass": True}, "stale": []},
+    ],
+)
+def test_bad_freshness_is_unavailable_and_never_invalidates_the_result(freshness) -> None:
+    job_id = uuid4()
+    line = _dbt_line(job_id, status="success", error=None, freshness=freshness)
+    parsed = parse_dbt_result(line, job_id, DBT_REDACTOR)
+    assert parsed is not None
+    assert (parsed["status"], parsed["freshness"]) == ("success", {"status": "unavailable"})
+
+
+def test_dbt_result_drops_stale_ids_holding_a_secret() -> None:
+    job_id = uuid4()
+    freshness = {
+        "status": "checked",
+        "counts": {"warn": 2},
+        "stale": ["source.heron.raw.ok", f"source.heron.raw.{DBT}"],
+    }
+    line = _dbt_line(job_id, status="success", error=None, freshness=freshness)
+    parsed = parse_dbt_result(line, job_id, DBT_REDACTOR)
+    assert parsed["freshness"]["stale"] == ["source.heron.raw.ok"]
 
 
 @pytest.mark.parametrize(

@@ -618,6 +618,44 @@ _UNIQUE_ID: Final = re.compile(
     r"|semantic_model|saved_query)\.[A-Za-z0-9_]{1,128}\.[A-Za-z0-9_.\-]{1,255}"
 )
 MAX_DBT_FAILED_IDS: Final = 50
+_FRESHNESS_COUNT_KEYS: Final = frozenset({"pass", "warn", "error", "runtime error", "other"})
+FRESHNESS_UNAVAILABLE: Final = {"status": "unavailable"}
+
+
+def parse_freshness(freshness: Any, redactor: Redactor) -> dict[str, Any] | None:
+    """The worker's freshness report in its fixed shape (IP-0005 D-e).
+
+    ``None`` stays ``None`` (no check ran). Anything that does not fit the
+    shape becomes ``{"status": "unavailable"}``: freshness is warn only and must
+    never turn a valid result into an invalid one.
+    """
+    if freshness is None:
+        return None
+    if not isinstance(freshness, dict) or freshness.get("status") != "checked":
+        return dict(FRESHNESS_UNAVAILABLE)
+    counts = freshness.get("counts")
+    stale = freshness.get("stale")
+    if (
+        not isinstance(counts, dict)
+        or set(counts) - _FRESHNESS_COUNT_KEYS
+        or not isinstance(stale, list)
+        or len(stale) > MAX_DBT_FAILED_IDS
+        or not all(
+            isinstance(i, str) and i.startswith("source.") and _UNIQUE_ID.fullmatch(i)
+            for i in stale
+        )
+    ):
+        return dict(FRESHNESS_UNAVAILABLE)
+    try:
+        clean_counts = {key: _count(value) for key, value in sorted(counts.items())}
+    except TypeError, ValueError:
+        return dict(FRESHNESS_UNAVAILABLE)
+    return {
+        "status": "checked",
+        "counts": clean_counts,
+        # Defense in depth: an id that holds a known secret is dropped.
+        "stale": [i for i in stale if redactor.redact(i) == i],
+    }
 
 
 def parse_dbt_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict[str, Any] | None:
@@ -625,6 +663,7 @@ def parse_dbt_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict
 
     Only counts, the elapsed time and failed node ids (unique_id shape, at most
     50) are kept: never dbt messages or SQL (IP-0004 dbt worker contract).
+    The freshness report (IP-0005) keeps only counts and source ids.
     """
     if not line or len(line) > MAX_RESULT_CHARS:
         return None
@@ -672,6 +711,7 @@ def parse_dbt_result(line: str | None, job_id: UUID, redactor: Redactor) -> dict
             "status": body["status"],
             "error": _code(body.get("error")),
             "build": clean_build,
+            "freshness": parse_freshness(body.get("freshness"), redactor),
         }
     except ValueError, TypeError:
         return None
