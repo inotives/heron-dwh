@@ -121,6 +121,11 @@ async def test_assets_and_price_history(market, reader) -> None:
     assert s["inactive"] not in listed
     everything = await service.list_assets(include_inactive=True)
     assert s["inactive"] in {a.symbol for a in everything.assets}
+    crypto_only = {a.asset_class for a in (await service.list_assets("crypto")).assets}
+    assert crypto_only == {"crypto"}
+    etfs = await service.market_summary(asset_class="etf")
+    assert {row.asset_class for row in etfs.assets} == {"etf"}
+    assert s["empty"] in {row.symbol for row in etfs.assets}
     detail = await service.get_asset(s["inactive"].lower())
     assert (detail.is_active, detail.yahoo_ticker) == (False, f"{s['inactive']}-T")
 

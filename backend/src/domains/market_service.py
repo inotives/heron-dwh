@@ -52,6 +52,8 @@ MAX_SUMMARY_SYMBOLS: Final = 50
 MIN_COMPARE_SYMBOLS: Final = 2
 MAX_COMPARE_SYMBOLS: Final = 10
 MIN_RETURNS: Final = 10
+# A raw symbol list longer than this is refused before any symbol is parsed.
+MAX_RAW_SYMBOLS: Final = 200
 
 
 class InvalidInputError(ValueError):
@@ -74,8 +76,16 @@ def normalize_symbol(raw: str) -> str:
 
 
 def normalize_symbols(raw: Iterable[str]) -> list[str]:
-    """Normalized symbols in input order, duplicates removed."""
-    return list(dict.fromkeys(normalize_symbol(item) for item in raw))
+    """Normalized symbols in input order, duplicates removed.
+
+    A bare string is refused: it is iterable, but it is one symbol, not a list.
+    """
+    if isinstance(raw, str):
+        raise InvalidInputError("symbols must be a list")
+    items = list(raw)
+    if len(items) > MAX_RAW_SYMBOLS:
+        raise InvalidInputError(f"at most {MAX_RAW_SYMBOLS} symbols")
+    return list(dict.fromkeys(normalize_symbol(item) for item in items))
 
 
 def check_asset_class(asset_class: str | None) -> str | None:
@@ -85,7 +95,18 @@ def check_asset_class(asset_class: str | None) -> str | None:
 
 
 def resolve_window(start: date | None, end: date | None, latest: date | None) -> tuple[date, date]:
-    """The requested range, or the last DEFAULT_WINDOW_DAYS days up to ``latest``."""
+    """The requested range, or the last DEFAULT_WINDOW_DAYS days up to ``latest``.
+
+    Dates near ``date.min`` or ``date.max`` make the default arithmetic leave
+    the calendar; that is invalid input, not a server error.
+    """
+    try:
+        return _resolve_window(start, end, latest)
+    except OverflowError:
+        raise InvalidInputError("invalid date range") from None
+
+
+def _resolve_window(start: date | None, end: date | None, latest: date | None) -> tuple[date, date]:
     if end is None:
         if start is not None:
             end = min(start + timedelta(days=MAX_RANGE_DAYS - 1), latest or start)

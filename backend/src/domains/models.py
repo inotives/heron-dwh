@@ -117,4 +117,6 @@ class Comparison(BaseModel):
     assets: list[AssetPerformance]
     shared_dates: int = Field(description="Dates on which every symbol has a price.")
     correlations: list[Correlation]
-    rebased: list[RebasedPoint]
+    rebased: list[RebasedPoint] = Field(
+        description="Empty when the symbols share no date or a first shared price is not positive."
+    )

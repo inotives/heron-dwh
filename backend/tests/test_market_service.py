@@ -173,6 +173,17 @@ def test_window_defaults_and_limits() -> None:
         ms.resolve_window(start, start + timedelta(days=1830), None)
     with pytest.raises(ms.InvalidInputError, match="must not be after"):
         ms.resolve_window(date(2026, 1, 2), date(2026, 1, 1), None)
+    # Dates at the edge of the calendar are invalid input, never an overflow.
+    for start, end in ((date.max, None), (None, date(1, 1, 2)), (None, date(1, 1, 1))):
+        with pytest.raises(ms.InvalidInputError, match="invalid date range"):
+            ms.resolve_window(start, end, None)
+
+
+def test_symbol_lists_must_be_lists_of_bounded_length() -> None:
+    with pytest.raises(ms.InvalidInputError, match="must be a list"):
+        ms.normalize_symbols("BTCETH")
+    with pytest.raises(ms.InvalidInputError, match="at most 200"):
+        ms.normalize_symbols(["BTC"] * 201)
 
 
 # --- math ------------------------------------------------------------------------
@@ -329,7 +340,22 @@ def test_market_service_dependency_uses_the_mcp_reader_engine() -> None:
     assert service._prices._engine is databases.mcp_reader
 
 
-def test_no_domain_module_names_the_app_writer_engine() -> None:
+# Other roles' engines, pools and passwords, and building an engine at all:
+# domain modules get the mcp_reader engine only through their caller.
+FORBIDDEN_NAMES = {
+    "app_writer",
+    "appwriter",
+    "get_app_writer",
+    "migrator",
+    "ingest_writer",
+    "dbt_transformer",
+    "create_async_engine",
+    "create_engine",
+    "databases",
+}
+
+
+def test_no_domain_module_names_another_engine() -> None:
     offenders = []
     for path in sorted((SRC / "domains").rglob("*.py")):
         tree = ast.parse(path.read_text())
@@ -343,6 +369,12 @@ def test_no_domain_module_names_the_app_writer_engine() -> None:
                 if isinstance(node, ast.alias)
                 else None
             )
-            if name and name.lower() in {"app_writer", "appwriter", "get_app_writer"}:
+            if name and name.lower() in FORBIDDEN_NAMES:
+                offenders.append(f"{path.relative_to(SRC)}:{node.lineno}")
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value.lower() in FORBIDDEN_NAMES
+            ):
                 offenders.append(f"{path.relative_to(SRC)}:{node.lineno}")
     assert offenders == []
