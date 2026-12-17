@@ -325,7 +325,7 @@ heron-dwh/
 | **Phase 1** | Core Auth, Extensible Identity & Application RBAC | `Completed` | Bearer auth, `users`/`auth_accounts`, 3 roles, seed users, `/mcp` auth | Accepted 2026-12-14 (IP-0002, PR #11) |
 | **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Completed` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | Accepted 2026-12-15 (IP-0003, PR #18) |
 | **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Completed` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | Accepted 2026-12-16 (IP-0004) |
-| **Phase 4** | Unified Domain REST API & FastMCP Agent Server | `Not Started` | `mcp_reader` repos, domain REST endpoints, FastMCP tools | — |
+| **Phase 4** | Unified Domain REST API & FastMCP Agent Server | `Completed` | `mcp_reader` repos, domain REST endpoints, FastMCP tools | Accepted 2026-12-17 (IP-0005) |
 | **Phase 5** | Frontend UI, D3.js Charts, Admin Consoles & CI/CD | `Not Started` | OpenAPI types, D3 charts, Engineering & User Admin UIs, GitHub Actions | — |
 | **Phase 6** | Trades, Portfolio PnL & OIDC/OAuth SSO *(Future)* | `Deferred` | Trades source, `fct_trades`, `aggr_financial_daily_pnl`, OIDC/OAuth | — |
 
@@ -427,6 +427,7 @@ heron-dwh/
   4. Automated tests verifying RBAC access, MCP tool execution, and read-only DB enforcement.
 * **Exit Criteria:**
   * MCP Inspector / Claude Desktop authenticates to `/mcp` with a `data_analyst` Bearer token, discovers all tools, and retrieves market analytics resolved by source priority across the registered sources (Yahoo prices with the registry and CoinGecko catalogue data), with zero write permissions. Two-source priority resolution is proven by dbt unit tests until a second price source exists. (Amended during IP-0005; the draft said "cross-source market analytics".)
+* **Completion note (2026-12-17):** Accepted by the human (IP-0005). Every automated Exit Criterion was verified after the final change: the integration suite (818 tests, including `test_phase4_exit_criteria.py`) runs the real backend container and a real dbt worker in a disposable Compose project; a FastMCP client over HTTP with a `data_analyst` PAT lists the five tools and gets market analytics from each, gets `401` without a credential, and has no write access. Unit tests (634), ruff, `dbt parse` and gitleaks pass. The agent also ran a live Yahoo ingestion, dbt build, market REST and MCP over HTTP on the development stack. The manual MCP Inspector / Claude Desktop check is deferred by the human until the UI is live (Phase 5). Decisions D46–D52 were added and D40 amended; the review corrected D47 and recorded the Yahoo adjustment-basis limit. Follow-ups: BL-0015, BL-0016, BL-0017, BL-0018.
 
 ---
 
