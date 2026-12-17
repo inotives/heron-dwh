@@ -133,6 +133,11 @@ async def test_unexpected_errors_are_masked(monkeypatch: pytest.MonkeyPatch) -> 
         ("list_tracked_assets", {"asset_class": "SECRETxyz"}, "invalid arguments: asset_class"),
         ("get_market_summary", {"symbols": "SECRETxyz"}, "invalid arguments: symbols"),
         (
+            "list_tracked_assets",
+            {"SECRETkey" * 20: 1, "asset_class": "SECRETxyz"},
+            "invalid arguments: asset_class, unknown argument",
+        ),
+        (
             "compare_assets",
             {"symbols": ["BTC", "AAPL"], "end_date": "SECRETxyz", "start_date": 5},
             "invalid arguments: end_date, start_date",

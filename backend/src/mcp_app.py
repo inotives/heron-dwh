@@ -66,6 +66,9 @@ READER_ENGINE_STATE = "mcp_reader_engine"
 mcp = FastMCP("heron-dwh", mask_error_details=True)
 
 
+_UNKNOWN_ARGUMENT = frozenset({"unexpected_keyword_argument", "extra_forbidden"})
+
+
 class ArgumentErrors(Middleware):
     """Answer a bad tool argument with fixed text that names only the fields.
 
@@ -81,8 +84,12 @@ class ArgumentErrors(Middleware):
             fields: list[str] = []
             if isinstance(cause, PydanticValidationError):
                 for error in cause.errors():
-                    name = str(error["loc"][0]) if error["loc"] else ""
-                    if name and name not in fields:
+                    # A key the tool does not declare is the caller's input too.
+                    if error["type"] in _UNKNOWN_ARGUMENT or not error["loc"]:
+                        name = "unknown argument"
+                    else:
+                        name = str(error["loc"][0])
+                    if name not in fields:
                         fields.append(name)
             detail = f": {', '.join(sorted(fields))}" if fields else ""
             raise ToolError(f"invalid arguments{detail}") from None
