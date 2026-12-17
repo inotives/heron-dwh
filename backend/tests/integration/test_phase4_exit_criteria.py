@@ -39,7 +39,7 @@ MARKET_TOOLS = {"list_tracked_assets", "get_price_history", "get_market_summary"
 @pytest.fixture(scope="module")
 def warehouse(stack: ComposeStack, live: Live) -> Iterator[dict]:  # noqa: F811
     today = datetime.now(UTC).date()
-    tag = f"EX{uuid4().hex[:6].upper()}"
+    tag = f"ITEX{uuid4().hex[:6].upper()}"
     symbols = {"crypto": f"{tag}C", "equity": f"{tag}E"}
     with stack.connect("app_writer") as conn:
         ids = {kind: _asset(conn, symbol, kind) for kind, symbol in symbols.items()}

@@ -63,7 +63,7 @@ def _equity_rows() -> list[dict]:
 
 @pytest.fixture(scope="module")
 def market(stack: ComposeStack) -> Iterator[dict]:
-    tag = f"MK{uuid4().hex[:6].upper()}"
+    tag = f"ITMK{uuid4().hex[:6].upper()}"
     symbols = {"crypto": f"{tag}C", "equity": f"{tag}E", "inactive": f"{tag}X", "empty": f"{tag}N"}
     with stack.connect("app_writer") as conn:
         ids = {
