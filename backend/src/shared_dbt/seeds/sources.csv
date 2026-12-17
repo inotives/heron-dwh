@@ -1,0 +1,3 @@
+source_name,display_name,source_type,is_best_effort
+coingecko,CoinGecko,vendor_api,false
+yahoo_finance,Yahoo Finance,unofficial_api,true

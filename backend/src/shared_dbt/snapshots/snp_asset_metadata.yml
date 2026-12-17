@@ -1,0 +1,16 @@
+version: 2
+
+# History of the tracked-asset registry (IP-0005 D-h). A new version is
+# recorded when a build sees a changed updated_at; changes between two builds
+# collapse into one version. Built in mart and readable by mcp_reader
+# (dbt_project.yml).
+snapshots:
+  - name: snp_asset_metadata
+    relation: source('config', 'tracked_assets')
+    description: >
+      One row per version of each config.tracked_assets row, with dbt_valid_from
+      and dbt_valid_to (null for the current version).
+    config:
+      unique_key: id
+      strategy: timestamp
+      updated_at: updated_at

@@ -1,0 +1,16 @@
+version: 2
+
+seeds:
+  - name: sources
+    description: >
+      The data sources heron-dwh ingests (IP-0005). is_best_effort marks a
+      source whose failures never block others (D13).
+    config:
+      column_types:
+        source_name: text
+        display_name: text
+        source_type: text
+        is_best_effort: boolean
+    columns:
+      - name: source_name
+        data_tests: [unique, not_null]

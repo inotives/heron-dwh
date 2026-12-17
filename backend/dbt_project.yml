@@ -57,16 +57,23 @@ models:
       +schema: mart
       +grants:
         select: ["mcp_reader"]
+    reference:
+      +schema: mart
+      +grants:
+        select: ["mcp_reader"]
 
 # Seeds are static reference data, loaded like a source into staging.
 seeds:
   heron:
     +schema: staging
 
-# Snapshots follow the mart naming convention snp_ (spec 5.2).
+# Snapshots follow the mart naming convention snp_ (spec 5.2) and are read
+# by mcp_reader like the other marts (D8).
 snapshots:
   heron:
     +schema: mart
+    +grants:
+      select: ["mcp_reader"]
 
 # Data tests default to the custom schema dbt_test__audit, which
 # dbt_transformer cannot create. Stored failures (store_failures) go to

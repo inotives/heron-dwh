@@ -141,3 +141,67 @@ def test_violations_flags_legacy_target_schema() -> None:
         }
     }
     assert violations(manifest) == ["snapshot.heron.snp_probe: sets legacy target_schema"]
+
+
+MART_READER = "mcp_reader"
+# Raw sources that ingestion writes today; each must declare warn-only freshness.
+FRESH_RAW_SOURCES = {"coingecko_coins", "coingecko_asset_platforms", "yahoo_finance_ohlcv"}
+
+
+def grant_violations(manifest: dict) -> list[str]:
+    """Mart models and snapshots must grant SELECT to mcp_reader (D8, D41)."""
+    found = []
+    for unique_id, node in manifest["nodes"].items():
+        if node["resource_type"] not in {"model", "snapshot"} or node["schema"] != "mart":
+            continue
+        grants = (node.get("config") or {}).get("grants") or {}
+        if MART_READER not in (grants.get("select") or []):
+            found.append(f"{unique_id}: no select grant to {MART_READER}")
+    return found
+
+
+def freshness_violations(manifest: dict) -> list[str]:
+    """Written raw sources warn after 36 hours and never error (IP-0005 D-e)."""
+    found = []
+    seen = set()
+    for unique_id, source in manifest["sources"].items():
+        if source["source_name"] != "raw" or source["name"] not in FRESH_RAW_SOURCES:
+            continue
+        seen.add(source["name"])
+        freshness = source.get("freshness") or {}
+        warn = freshness.get("warn_after") or {}
+        error = freshness.get("error_after") or {}
+        if source.get("loaded_at_field") != "ingested_at":
+            found.append(f"{unique_id}: loaded_at_field is not ingested_at")
+        if (warn.get("count"), warn.get("period")) != (36, "hour"):
+            found.append(f"{unique_id}: warn_after is not 36 hours")
+        if error.get("count") is not None:
+            found.append(f"{unique_id}: sets error_after")
+    found.extend(f"source.heron.raw.{name}: missing" for name in FRESH_RAW_SOURCES - seen)
+    return found
+
+
+@pytest.mark.skipif(not DBT.exists(), reason="dbt is not installed in this environment")
+def test_marts_grants_and_freshness(tmp_path: Path) -> None:
+    manifest = _parse(BACKEND, tmp_path)
+    assert grant_violations(manifest) == []
+    assert freshness_violations(manifest) == []
+    marts = {
+        node["name"]
+        for node in manifest["nodes"].values()
+        if node["resource_type"] in {"model", "snapshot"} and node["schema"] == "mart"
+    }
+    assert {"dim_dates", "dim_sources", "snp_asset_metadata"} <= marts
+
+
+def test_grant_check_flags_a_mart_without_the_reader_grant() -> None:
+    manifest = {
+        "nodes": {
+            "model.heron.dim_probe": {
+                "resource_type": "model",
+                "schema": "mart",
+                "config": {"grants": {"select": ["someone_else"]}},
+            }
+        }
+    }
+    assert grant_violations(manifest) == ["model.heron.dim_probe: no select grant to mcp_reader"]
