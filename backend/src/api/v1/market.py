@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
 from src.api.v1.common import Market, not_found
 from src.core.auth import Role, require_roles
-from src.domains.market_service import InvalidInputError, UnknownSymbolError
+from src.domains.market_service import InvalidInputError, UnknownSymbolError, normalize_symbol
 from src.domains.models import (
     AssetClass,
     AssetList,
@@ -55,6 +55,17 @@ async def _call[T](where: str, result: Awaitable[T]) -> T:
         raise not_found() from None
 
 
+def _path_symbol(symbol: str) -> str:
+    """A path symbol that breaks the rule is a ``path`` error, not a ``query`` one."""
+    try:
+        return normalize_symbol(symbol)
+    except InvalidInputError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"loc": ["path"], "msg": str(exc), "type": "value_error"}],
+        ) from None
+
+
 @router.get("/assets")
 async def list_assets(
     market: Market,
@@ -68,7 +79,7 @@ async def list_assets(
 @router.get("/assets/{symbol}", responses={404: {"description": "Unknown symbol"}})
 async def get_asset(market: Market, symbol: SymbolPath) -> MarketAsset:
     """One tracked asset, active or not."""
-    return await _call("path", market.get_asset(symbol))
+    return await _call("path", market.get_asset(_path_symbol(symbol)))
 
 
 @router.get("/prices/{symbol}", responses=NOT_FOUND)
@@ -83,7 +94,7 @@ async def get_prices(
     Each day comes from the highest-priority source that has it. The default
     window is the last 90 days up to the latest price; at most 1,830 days.
     """
-    return await _call("query", market.price_history(symbol, start_date, end_date))
+    return await _call("query", market.price_history(_path_symbol(symbol), start_date, end_date))
 
 
 @router.get("/summary", responses=NOT_FOUND)

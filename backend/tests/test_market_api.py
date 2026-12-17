@@ -120,6 +120,7 @@ async def test_unknown_and_inactive_symbols_get_404(client) -> None:
         ),
         ("/api/v1/market/prices/BTC", {"end_date": "0001-01-01"}, "query"),
         ("/api/v1/market/assets/BTC%3BDROP", {}, "path"),
+        ("/api/v1/market/prices/BTC%3BDROP", {}, "path"),
         ("/api/v1/market/summary", [("symbols", f"S{n}") for n in range(51)], "query"),
     ],
 )
