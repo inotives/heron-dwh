@@ -119,3 +119,28 @@ async def test_unexpected_errors_are_masked(monkeypatch: pytest.MonkeyPatch) -> 
             await client.call_tool("list_tracked_assets")
     assert "test-secret-not-real" not in str(caught.value)
     assert "db host" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "message"),
+    [
+        (
+            "get_price_history",
+            {"symbol": "BTC", "start_date": "SECRETxyz"},
+            "invalid arguments: start_date",
+        ),
+        ("get_price_history", {"symbol": 12345678}, "invalid arguments: symbol"),
+        ("list_tracked_assets", {"asset_class": "SECRETxyz"}, "invalid arguments: asset_class"),
+        ("get_market_summary", {"symbols": "SECRETxyz"}, "invalid arguments: symbols"),
+        (
+            "compare_assets",
+            {"symbols": ["BTC", "AAPL"], "end_date": "SECRETxyz", "start_date": 5},
+            "invalid arguments: end_date, start_date",
+        ),
+    ],
+)
+async def test_argument_errors_never_echo_input(client, tool, arguments, message) -> None:
+    with pytest.raises(ToolError) as caught:
+        await client.call_tool(tool, arguments)
+    assert str(caught.value) == message
+    assert "SECRET" not in str(caught.value) and "12345678" not in str(caught.value)

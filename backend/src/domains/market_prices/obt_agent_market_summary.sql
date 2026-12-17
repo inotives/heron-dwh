@@ -21,7 +21,9 @@ with assets as (
     where is_active
 ),
 
-prices as (
+-- not materialized: each lateral below reads fct_daily_prices through its
+-- (asset_id, price_date) index instead of scanning a materialized copy.
+prices as not materialized (
     select asset_id, price_date, close, adjusted_close, volume, source_name
     from {{ ref('fct_daily_prices') }}
 ),

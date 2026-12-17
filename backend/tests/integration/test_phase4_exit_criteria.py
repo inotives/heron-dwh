@@ -116,7 +116,7 @@ async def test_an_analyst_discovers_and_uses_every_tool_over_http(warehouse) -> 
         assert rows[s["crypto"]]["last_source_name"] == "yahoo_finance"
         assert rows[s["crypto"]]["days_since_last_price"] == 1
         assert rows[s["crypto"]]["volatility_30d"] is not None
-        assert rows[s["equity"]]["return_1d"] > 0  # the split day is absorbed
+        assert rows[s["equity"]]["return_1d"] > 0  # returns use adjusted_close, not close
 
         comparison = (
             await client.call_tool("compare_assets", {"symbols": list(s.values())})

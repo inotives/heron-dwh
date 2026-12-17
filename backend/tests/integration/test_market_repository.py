@@ -1,7 +1,7 @@
 """The market service on a real mcp_reader engine after a dbt build (IP-0005 T-0004).
 
-Fixed Yahoo raw rows for two tracked assets (one crypto, one equity, with a
-split day) and an inactive asset go through `dbt build`; the service then
+Fixed Yahoo raw rows for two tracked assets (one crypto, one equity whose
+close and adj_close part ways) and an inactive asset go through `dbt build`; the service then
 reads `mart.*` through the read-only repositories:
 
 - every query runs and returns the documented models;
@@ -49,7 +49,11 @@ def _crypto_close(i: int) -> float:
 
 
 def _equity_rows() -> list[dict]:
-    """Weekday rows; the raw close drops 10x half way (a split), adj_close does not."""
+    """Weekday rows; close drops 10x half way while adj_close stays smooth.
+
+    Not how Yahoo behaves (its close is split-adjusted too); it proves that
+    analytics use adjusted_close, not close.
+    """
     rows = []
     for i in range(DAYS):
         day = TODAY - timedelta(days=DAYS - i)
@@ -163,7 +167,7 @@ async def test_summary_matches_the_math(market, reader) -> None:
     assert crypto.high_52w == max(closes) and crypto.low_52w == min(closes)
 
     equity = rows[s["equity"]]
-    # Returns use adjusted_close: the split day is not a -90% move.
+    # Returns use adjusted_close: the close drop is not a -90% move.
     assert equity.return_1d is not None and equity.return_1d > 0
     assert equity.last_close == pytest.approx(equity.last_adjusted_close / 10)
 

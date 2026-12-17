@@ -111,6 +111,8 @@ Expected results:
   first `dbt build` after midnight UTC.
 - Each day's price comes from the source whose mapping has the lowest
   `priority`. Today only Yahoo Finance provides prices.
-- Returns are fractions (`0.05` is +5%) on the split- and dividend-adjusted
-  close. Volatility is annualized with 365 days for crypto and 252 for other
+- Returns are fractions (`0.05` is +5%) on Yahoo's split- and
+  dividend-adjusted close. After a split or dividend, older days keep the
+  previous basis until an engineer reloads the history with a longer window
+  (see the README, [Market data](../README.md#market-data)). Volatility is annualized with 365 days for crypto and 252 for other
   classes, and is `null` with fewer than 10 daily returns.

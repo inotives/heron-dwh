@@ -31,11 +31,13 @@ from datetime import date
 
 from fastapi import Request
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import ToolError, ValidationError
 from fastmcp.server.dependencies import get_http_request
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from pydantic import BaseModel
+from pydantic import ValidationError as PydanticValidationError
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -62,6 +64,31 @@ READER_ENGINE_STATE = "mcp_reader_engine"
 
 # Tool errors reach the client only as a generic message.
 mcp = FastMCP("heron-dwh", mask_error_details=True)
+
+
+class ArgumentErrors(Middleware):
+    """Answer a bad tool argument with fixed text that names only the fields.
+
+    FastMCP's own message for an argument that fails validation quotes the
+    value (pydantic's ``input_value``); REST 422s never echo input (D52).
+    """
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):
+        try:
+            return await call_next(context)
+        except ValidationError as exc:
+            cause = exc.__cause__
+            fields: list[str] = []
+            if isinstance(cause, PydanticValidationError):
+                for error in cause.errors():
+                    name = str(error["loc"][0]) if error["loc"] else ""
+                    if name and name not in fields:
+                        fields.append(name)
+            detail = f": {', '.join(sorted(fields))}" if fields else ""
+            raise ToolError(f"invalid arguments{detail}") from None
+
+
+mcp.add_middleware(ArgumentErrors())
 
 # SDK loggers that put MCP session ids into INFO, WARNING and ERROR records.
 SESSION_ID_LOGGERS = ("mcp.server.streamable_http_manager", "mcp.server.streamable_http")
@@ -132,7 +159,8 @@ _DATA_NOTE = (
     " Prices are daily, for completed UTC days only (today appears after the next"
     " warehouse build), in the asset's base currency. Each day's price comes from the"
     " highest-priority source that has it. Returns are fractions (0.05 = +5%) on the"
-    " split- and dividend-adjusted close."
+    " split- and dividend-adjusted close; right after a split or dividend, older days"
+    " may keep the previous basis until history is reloaded."
 )
 
 
