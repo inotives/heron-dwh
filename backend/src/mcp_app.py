@@ -58,6 +58,7 @@ from src.domains.models import (
 
 MCP_PATH = "/mcp"
 CURRENT_USER_STATE = "current_user"
+READER_ENGINE_STATE = "mcp_reader_engine"
 
 # Tool errors reach the client only as a generic message.
 mcp = FastMCP("heron-dwh", mask_error_details=True)
@@ -107,10 +108,16 @@ async def whoami() -> WhoAmI:
 def market_service() -> MarketService:
     """The market service on the ``mcp_reader`` engine of the serving app.
 
+    Inside ``/mcp`` the request's ``app`` is FastMCP's own Starlette app, not
+    the FastAPI app that holds the engines, so ``BearerGuard`` hands the
+    ``mcp_reader`` engine over in the request state, as it does the user.
     Tool bodies reach the warehouse only through this accessor; unit tests
     replace it with a service on fake repositories.
     """
-    return MarketService.for_engine(get_http_request().app.state.databases.mcp_reader)
+    engine = getattr(get_http_request().state, READER_ENGINE_STATE, None)
+    if engine is None:
+        raise RuntimeError("no mcp_reader engine on the request")
+    return MarketService.for_engine(engine)
 
 
 async def _tool_call[T](result: Awaitable[T]) -> T:
@@ -217,6 +224,9 @@ class BearerGuard:
             await response(scope, receive, send)
             return
         request.state.current_user = user  # stored in scope["state"]
+        # The FastAPI app (scope["app"] here) holds the engines; FastMCP's
+        # inner app replaces scope["app"] before the tools run.
+        setattr(request.state, READER_ENGINE_STATE, request.app.state.databases.mcp_reader)
         scope["user"] = session_principal(user)
         await self.app(scope, receive, send)
 
