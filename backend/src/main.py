@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from src.api.v1 import admin, assets, auth, jobs
+from src.api.v1 import admin, assets, auth, jobs, market
 from src.api.v1.common import require_data_engineer
 from src.core.config import SettingsError, load_settings
 from src.core.coordinator import Coordinator
@@ -82,6 +82,7 @@ app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(assets.router)
 app.include_router(jobs.router)
+app.include_router(market.router)
 app.router.routes.append(mcp_route)  # /mcp, behind the Bearer verifier
 
 

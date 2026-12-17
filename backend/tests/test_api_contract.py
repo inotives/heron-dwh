@@ -83,6 +83,10 @@ def test_expected_routes_exist() -> None:
         ("/api/v1/admin/users/{user_id}", "patch"),
         ("/api/v1/admin/users/{user_id}/tokens", "get"),
         ("/api/v1/admin/users/{user_id}/tokens/{token_id}", "delete"),
+        ("/api/v1/market/assets", "get"),
+        ("/api/v1/market/assets/{symbol}", "get"),
+        ("/api/v1/market/prices/{symbol}", "get"),
+        ("/api/v1/market/summary", "get"),
     }
 
 
