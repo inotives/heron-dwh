@@ -17,3 +17,73 @@ models:
         data_tests: [not_null]
       - name: close
         data_tests: [not_null]
+
+  - name: int__asset_daily_prices_by_source
+    description: >
+      Daily prices of active tracked assets from every price source, one row
+      per asset, day and source, each fetched with the asset's current active
+      mapping. Only yahoo_finance has daily prices today (IP-0005 D-a).
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [asset_id, price_date, source_name]
+    columns:
+      - name: source_name
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [coingecko, yahoo_finance]
+      - name: close
+        data_tests: [not_null]
+
+  - name: int__unified_asset_prices
+    description: >
+      One row per asset and day from the source with the lowest active
+      mapping priority that has the day (ties: source_name), including the
+      current UTC day. adjusted_close is adj_close, else close (IP-0005 D-b, D-n).
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [asset_id, price_date]
+    columns:
+      - name: adjusted_close
+        data_tests: [not_null]
+      - name: source_count
+        description: How many sources with an active mapping had the day.
+        data_tests: [not_null]
+
+unit_tests:
+  - name: unified_prices_pick_by_priority_and_fall_back
+    description: >
+      The lowest priority wins, a lower-priority source fills a missing day,
+      an inactive mapping is ignored, equal priorities fall back to
+      source_name, and adjusted_close falls back to close.
+    model: int__unified_asset_prices
+    given:
+      - input: ref('int__asset_daily_prices_by_source')
+        rows:
+          # Asset a: coingecko (1) preferred over yahoo_finance (2).
+          - {asset_id: "00000000-0000-0000-0000-00000000000a", price_date: "2026-01-01", source_name: coingecko, close: 101, adj_close: null}
+          - {asset_id: "00000000-0000-0000-0000-00000000000a", price_date: "2026-01-01", source_name: yahoo_finance, close: 102, adj_close: 102}
+          - {asset_id: "00000000-0000-0000-0000-00000000000a", price_date: "2026-01-02", source_name: yahoo_finance, close: 20, adj_close: 200}
+          # Asset b: the coingecko mapping is inactive.
+          - {asset_id: "00000000-0000-0000-0000-00000000000b", price_date: "2026-01-01", source_name: coingecko, close: 1, adj_close: null}
+          - {asset_id: "00000000-0000-0000-0000-00000000000b", price_date: "2026-01-01", source_name: yahoo_finance, close: 2, adj_close: null}
+          # Asset c: equal priorities.
+          - {asset_id: "00000000-0000-0000-0000-00000000000c", price_date: "2026-01-01", source_name: yahoo_finance, close: 4, adj_close: null}
+          - {asset_id: "00000000-0000-0000-0000-00000000000c", price_date: "2026-01-01", source_name: coingecko, close: 3, adj_close: null}
+      - input: source('config', 'asset_source_mappings')
+        rows:
+          - {asset_id: "00000000-0000-0000-0000-00000000000a", source_name: coingecko, priority: 1, is_active: true}
+          - {asset_id: "00000000-0000-0000-0000-00000000000a", source_name: yahoo_finance, priority: 2, is_active: true}
+          - {asset_id: "00000000-0000-0000-0000-00000000000b", source_name: coingecko, priority: 1, is_active: false}
+          - {asset_id: "00000000-0000-0000-0000-00000000000b", source_name: yahoo_finance, priority: 5, is_active: true}
+          - {asset_id: "00000000-0000-0000-0000-00000000000c", source_name: coingecko, priority: 3, is_active: true}
+          - {asset_id: "00000000-0000-0000-0000-00000000000c", source_name: yahoo_finance, priority: 3, is_active: true}
+    expect:
+      rows:
+        - {asset_id: "00000000-0000-0000-0000-00000000000a", price_date: "2026-01-01", source_name: coingecko, source_priority: 1, source_count: 2, adjusted_close: 101}
+        - {asset_id: "00000000-0000-0000-0000-00000000000a", price_date: "2026-01-02", source_name: yahoo_finance, source_priority: 2, source_count: 1, adjusted_close: 200}
+        - {asset_id: "00000000-0000-0000-0000-00000000000b", price_date: "2026-01-01", source_name: yahoo_finance, source_priority: 5, source_count: 1, adjusted_close: 2}
+        - {asset_id: "00000000-0000-0000-0000-00000000000c", price_date: "2026-01-01", source_name: coingecko, source_priority: 3, source_count: 2, adjusted_close: 3}
