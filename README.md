@@ -166,7 +166,17 @@ The token (`heron_pat_...`) is shown only in the create response; store it then.
 
 A password change (`POST /api/v1/auth/password`) ends every login session of that user, including the current one, and returns a new JWT. Existing PATs stay valid. A `super_admin` can reset a password or deactivate a user with `PATCH /api/v1/admin/users/<id>`; both end the user's login sessions, and deactivation also blocks every PAT. The last active `super_admin` cannot be demoted or deactivated (`409`).
 
-**MCP clients.** The MCP endpoint is `http://127.0.0.1:8000/mcp` (streamable HTTP). Configure the client with the header `Authorization: Bearer <PAT>`. A request without a valid token gets `401`. Phase 1 has one tool, `whoami`, which returns the caller's id, email and role. To check the endpoint with curl:
+**MCP clients.** The MCP endpoint is `http://127.0.0.1:8000/mcp` (streamable HTTP). Configure the client with the header `Authorization: Bearer <PAT>`. A request without a valid token gets `401`. Every role, `data_analyst` included, can use the tools:
+
+| Tool | Returns |
+| --- | --- |
+| `whoami` | The caller's id, email and role. |
+| `list_tracked_assets` | Tracked assets with class, currency, status, Yahoo ticker and CoinGecko id. |
+| `get_price_history` | Daily prices of one active asset (default: last 90 days; at most 1,830 days). |
+| `get_market_summary` | Latest price, returns (1d, 7d, 30d, 90d, YTD), 30-day volatility, 52-week range and days since the last price. |
+| `compare_assets` | Returns, volatility, drawdown, correlations and a rebased series for 2 to 10 assets. |
+
+The tools read only `mart.*` as the read-only `mcp_reader` role, so they cannot change anything. Step-by-step setup for MCP Inspector, Claude Desktop and Claude Code is in [docs/mcp-clients.md](docs/mcp-clients.md). To check the endpoint with curl:
 
 ```sh
 curl -s http://127.0.0.1:8000/mcp \
@@ -176,6 +186,19 @@ curl -s http://127.0.0.1:8000/mcp \
 ```
 
 The response is an `initialize` result; the `mcp-session-id` response header names the session. A session belongs to the user who opened it.
+
+### Market data
+
+Every role reads the warehouse over REST with a login JWT or a PAT. These routes use the read-only `mcp_reader` role, like the MCP tools:
+
+```sh
+curl -s "http://127.0.0.1:8000/api/v1/market/assets?asset_class=crypto" -H "Authorization: Bearer $PAT"
+curl -s http://127.0.0.1:8000/api/v1/market/assets/BTC -H "Authorization: Bearer $PAT"
+curl -s "http://127.0.0.1:8000/api/v1/market/prices/BTC?start_date=2026-01-01" -H "Authorization: Bearer $PAT"
+curl -s "http://127.0.0.1:8000/api/v1/market/summary?symbols=BTC&symbols=AAPL" -H "Authorization: Bearer $PAT"
+```
+
+Prices are daily, for completed UTC days only. When several sources have a price for the same day, the source whose mapping has the lowest `priority` wins, and a lower-priority source fills the days the preferred one is missing. Only `yahoo_finance` provides prices today. Returns and risk figures use the split- and dividend-adjusted close (`adjusted_close`); the raw `close` is returned as well. An unknown symbol, or an inactive one on prices and summary, gets `404`; a bad symbol or date range gets `422`. The asset registry for engineers stays at `/api/v1/assets`.
 
 ### Ingestion jobs
 
@@ -230,9 +253,9 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/dbt/trigger -H "Authorization: Bear
 curl -s "http://127.0.0.1:8000/api/v1/jobs?job_type=dbt&limit=5" -H "Authorization: Bearer $PAT"
 ```
 
-The trigger answers `202` with the queued dbt job, or `503` while Docker is unavailable. A dbt job's `result.build` holds the counts per status and the ids of failed nodes; any model error or failing test ends it `FAILED`. The backend needs `DBT_TRANSFORMER_PASSWORD` in `.env` only to hand it to dbt workers.
+The trigger answers `202` with the queued dbt job, or `503` while Docker is unavailable. A dbt job's `result.build` holds the counts per status and the ids of failed nodes; any model error or failing test ends it `FAILED`. After a successful build the worker also runs `dbt source freshness`: `result.freshness` holds the counts per status and the ids of raw sources not loaded in the last 36 hours. Freshness only warns; it never fails the job. The backend needs `DBT_TRANSFORMER_PASSWORD` in `.env` only to hand it to dbt workers.
 
-The marts readable by `mcp_reader` are `mart.dim_assets`, `mart.dim_coingecko_coins`, `mart.dim_coingecko_asset_platforms` and `mart.fct_daily_ohlcv` (one row per asset and completed UTC day).
+The marts readable by `mcp_reader` are `mart.dim_assets`, `mart.dim_coingecko_coins`, `mart.dim_coingecko_asset_platforms`, `mart.dim_dates`, `mart.dim_sources`, `mart.fct_daily_ohlcv` (Yahoo, one row per asset and completed UTC day), `mart.fct_daily_prices` (one price per asset and completed UTC day, picked by source priority), `mart.obt_agent_market_summary` (one row per active asset) and the snapshot `mart.snp_asset_metadata` (history of the asset registry).
 
 Run dbt by hand with the tools service:
 
@@ -301,6 +324,7 @@ INTERNAL_API_URL=http://127.0.0.1:8000 pnpm dev    # optional dev server on the 
 | Document | Contents |
 | --- | --- |
 | [docs/heron-dwh-specification-and-plan.md](docs/heron-dwh-specification-and-plan.md) | Canonical specification, locked architectural decisions (D-numbered), and living phase tracker. |
+| [docs/mcp-clients.md](docs/mcp-clients.md) | Connect MCP Inspector, Claude Desktop or Claude Code to the local `/mcp` endpoint. |
 | [docs/financial-mcp-data-warehouse-specification-plan.md](docs/financial-mcp-data-warehouse-specification-plan.md) | Initial project specification draft (reference only). |
 | [AGENTS.md](AGENTS.md) | Non-negotiable architectural invariants and workflow rules for contributors and coding agents. |
 | [INSTRUCTIONS.md](INSTRUCTIONS.md) | Maintenance procedures, such as updating the Trinary skills. |
