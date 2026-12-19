@@ -71,7 +71,7 @@ class PatRecord:
     id: UUID
     user_id: UUID
     token_hash: str
-    expires_at: datetime
+    expires_at: datetime | None  # None: never expires (D22)
     revoked_at: datetime | None
     last_used_at: datetime | None
 
@@ -199,7 +199,7 @@ async def _authenticate_pat(token: str, store: AuthStore, now: datetime) -> Curr
         raise AuthenticationError("unknown_pat")
     if pat.revoked_at is not None:
         raise AuthenticationError("revoked_pat")
-    if pat.expires_at <= now:
+    if pat.expires_at is not None and pat.expires_at <= now:
         raise AuthenticationError("expired_pat")
     user = _active_user(await store.get_user(pat.user_id))
     current = _current_user(user, AuthMethod.PAT, pat.id)

@@ -202,7 +202,7 @@ EXPECTED_COLUMNS = {
         "name": ("text", "NO"),
         "token_prefix": ("text", "NO"),
         "token_hash": ("text", "NO"),
-        "expires_at": ("timestamp with time zone", "NO"),
+        "expires_at": ("timestamp with time zone", "YES"),  # NULL: never expires
         "last_used_at": ("timestamp with time zone", "YES"),
         "revoked_at": ("timestamp with time zone", "YES"),
         "created_at": ("timestamp with time zone", "NO"),
@@ -354,9 +354,10 @@ def test_duplicate_token_hash_fails_but_prefix_may_repeat(conns) -> None:
         conn.execute(sql, (SEED_USER_ID, "seed-hash"))
 
 
-def test_token_requires_expiry(conns) -> None:
+def test_token_expiry_may_be_null(conns) -> None:
+    """D22 as amended in IP-0006: NULL ``expires_at`` is a PAT that never expires."""
     conn = conns["app_writer"]
-    with pytest.raises(errors.NotNullViolation), conn.transaction(force_rollback=True):
+    with conn.transaction(force_rollback=True):
         conn.execute(
             "INSERT INTO auth.personal_access_tokens (user_id, name, token_prefix, token_hash) "
             "VALUES (%s, 'p', 'abcdefgh', 'no-expiry-hash')",

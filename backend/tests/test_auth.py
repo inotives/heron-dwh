@@ -376,3 +376,15 @@ async def test_require_login_session_refuses_pats(store: FakeStore) -> None:
     allowed = await _get(store, "/session", f"Bearer {_jwt(user)}")
     assert allowed.json() == {"method": "jwt"}
     assert (await _get(store, "/session", None)).status_code == 401
+
+
+async def test_never_expiring_pat_is_accepted(store: FakeStore) -> None:
+    """D22 as amended: ``expires_at`` NULL means the PAT never expires."""
+    token, record = store.add_pat(store.add_user(), expires_at=None)
+    current = await _auth(f"Bearer {token}", store, NOW + timedelta(days=3650))
+    assert current.token_id == record.id
+
+
+async def test_never_expiring_pat_still_stops_on_revoke(store: FakeStore) -> None:
+    token, _ = store.add_pat(store.add_user(), expires_at=None, revoked_at=NOW)
+    await _rejected(f"Bearer {token}", store, "revoked_pat", NOW)

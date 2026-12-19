@@ -10,7 +10,10 @@ URLs). It then removes NUL, which ``text`` columns refuse, and caps the line at
 
 import re
 from collections.abc import Iterable
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from src.core.config import Settings
 
 REDACTED: Final = "[REDACTED]"
 MAX_LINE_CHARS: Final = 8192
@@ -64,3 +67,19 @@ class Redactor:
         if len(line) > MAX_LINE_CHARS:
             line = line[: MAX_LINE_CHARS - len(TRUNCATED_MARKER)] + TRUNCATED_MARKER
         return line
+
+
+def settings_secret_values(settings: Settings) -> list[str]:
+    """Every secret value the backend holds, for a ``Redactor`` (D15)."""
+    secrets = [
+        settings.app_writer_password,
+        settings.mcp_reader_password,
+        settings.ingest_writer_password,
+        settings.dbt_transformer_password,
+        settings.jwt_secret_key,
+        settings.coingecko_api_key,
+        settings.seed_superadmin_password,
+        settings.seed_data_engineer_password,
+        settings.seed_data_analyst_password,
+    ]
+    return [secret.get_secret_value() for secret in secrets]

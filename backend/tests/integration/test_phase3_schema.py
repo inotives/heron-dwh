@@ -250,3 +250,23 @@ def test_catalogue_downgrade_guard_refuses_with_commodity(conns) -> None:
         )
         with pytest.raises(errors.RaiseException), conn.transaction():
             conn.execute(_guard("0007_reference_catalogues"))
+
+
+def test_pat_expiry_downgrade_guard_refuses_with_never_expiring_pat(conns) -> None:
+    """IP-0006: 0008 cannot be undone while a never-expiring PAT exists."""
+    conn = conns["migrator"]
+    with conn.transaction(force_rollback=True):
+        conn.execute("DELETE FROM auth.personal_access_tokens WHERE expires_at IS NULL")
+        conn.execute(_guard("0008_pat_optional_expiry"))  # none: passes
+        user_id = conn.execute(
+            "INSERT INTO auth.users (email, role)"
+            " VALUES ('it-never-guard@example.com', 'data_analyst') RETURNING id"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO auth.personal_access_tokens"
+            " (user_id, name, token_prefix, token_hash, expires_at)"
+            " VALUES (%s, 'it-never', 'itnever0', 'it-never-hash-not-real', NULL)",
+            (user_id,),
+        )
+        with pytest.raises(errors.RaiseException), conn.transaction():
+            conn.execute(_guard("0008_pat_optional_expiry"))

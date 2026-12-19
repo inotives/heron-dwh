@@ -1,4 +1,4 @@
-"""Login, current user, password change and own PATs (spec 4.2, D12).
+"""Login, current user, profile, password change and own PATs (spec 4.2, D12).
 
 Request bodies here hold passwords; they are never logged. Login failures
 return one generic ``401`` after a password check, also for unknown emails
@@ -19,6 +19,7 @@ from sqlalchemy import text
 from src.api.v1.common import (
     LOCAL_PROVIDER,
     AppWriter,
+    DisplayName,
     EmailInput,
     PasswordInput,
     TokenResponse,
@@ -96,9 +97,20 @@ class PasswordChangeRequest(BaseModel):
     new_password: PasswordInput
 
 
+class ProfileUpdateRequest(BaseModel):
+    display_name: DisplayName | None = Field(
+        description="Shown in the header; empty or null clears it and the email is shown"
+    )
+
+
 class TokenCreateRequest(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-    expires_in_days: int = Field(default=PAT_DEFAULT_DAYS, ge=1, le=PAT_MAX_DAYS)
+    expires_in_days: int | None = Field(
+        default=PAT_DEFAULT_DAYS,
+        ge=1,
+        le=PAT_MAX_DAYS,
+        description="1-365 days, default 90; null for a token that never expires (D22)",
+    )
 
 
 class TokenCreatedResponse(TokenResponse):
@@ -162,6 +174,27 @@ async def me(user: CurrentUserDep) -> MeResponse:
     # Authentication rejects inactive users, so an answer is always active.
     return MeResponse(
         id=user.id, email=user.email, display_name=user.display_name, role=user.role, is_active=True
+    )
+
+
+@router.patch("/me", responses=LOGIN_SESSION_RESPONSE)
+async def update_me(
+    body: ProfileUpdateRequest, response: Response, user: LoginSessionDep, engine: AppWriter
+) -> MeResponse:
+    """Change the caller's display name. The email is the sign-in and never changes (D27)."""
+    async with engine.begin() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "UPDATE auth.users SET display_name = :name, updated_at = now()"
+                    " WHERE id = :id RETURNING id, email, display_name, role::text AS role"
+                ),
+                {"name": body.display_name or None, "id": user.id},
+            )
+        ).one()
+    response.headers.update(NO_STORE)
+    return MeResponse(
+        id=row.id, email=row.email, display_name=row.display_name, role=row.role, is_active=True
     )
 
 
@@ -230,7 +263,11 @@ async def create_token(
     body: TokenCreateRequest, response: Response, user: LoginSessionDep, engine: AppWriter
 ) -> TokenCreatedResponse:
     pat = generate_pat()
-    expires_at = datetime.now(UTC) + timedelta(days=body.expires_in_days)
+    expires_at = (
+        None
+        if body.expires_in_days is None
+        else datetime.now(UTC) + timedelta(days=body.expires_in_days)
+    )
     async with engine.begin() as conn:
         row = (
             await conn.execute(
@@ -250,7 +287,11 @@ async def create_token(
                 },
             )
         ).one()
-    logger.info("personal access token created: prefix %s", pat.token_prefix)
+    logger.info(
+        "personal access token created: prefix %s%s",
+        pat.token_prefix,
+        "" if expires_at else " (never expires)",
+    )
     response.headers.update(NO_STORE)
     return TokenCreatedResponse(**row._asdict(), token=pat.token)
 

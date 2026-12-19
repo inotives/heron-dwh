@@ -49,6 +49,8 @@ from src.core.auth import (
     get_auth_store,
     get_settings,
 )
+from src.core.http_context import CORRELATION_STATE, redacted_traceback
+from src.core.redaction import Redactor, settings_secret_values
 from src.domains.market_service import InvalidInputError, MarketService, UnknownSymbolError
 from src.domains.models import (
     AssetClass,
@@ -58,9 +60,12 @@ from src.domains.models import (
     PriceHistory,
 )
 
+logger = logging.getLogger(__name__)
+
 MCP_PATH = "/mcp"
 CURRENT_USER_STATE = "current_user"
 READER_ENGINE_STATE = "mcp_reader_engine"
+REDACTOR_STATE = "heron_redactor"
 
 # Tool errors reach the client only as a generic message.
 mcp = FastMCP("heron-dwh", mask_error_details=True)
@@ -154,12 +159,32 @@ def market_service() -> MarketService:
     return MarketService.for_engine(engine)
 
 
+def internal_error(exc: Exception) -> ToolError:
+    """Log an unexpected tool error once, redacted, and return the client's fixed error.
+
+    FastMCP would log the traceback unredacted (BL-0015). The client gets
+    ``internal error (correlation id ...)``, the ID of the HTTP request.
+    """
+    try:
+        state = get_http_request().state
+    except RuntimeError:  # no HTTP request: the in-memory test client
+        state = None
+    cid = getattr(state, CORRELATION_STATE, None) or "unknown"
+    redactor = getattr(state, REDACTOR_STATE, None) or Redactor(())
+    logger.error("unhandled tool error [%s]\n%s", cid, redacted_traceback(exc, redactor))
+    return ToolError(f"internal error (correlation id {cid})")
+
+
 async def _tool_call[T](result: Awaitable[T]) -> T:
     try:
         return await result
     except (InvalidInputError, UnknownSymbolError) as exc:
         # Fixed text; an unknown symbol is echoed only after normalization.
         raise ToolError(str(exc)) from None
+    except ToolError:
+        raise
+    except Exception as exc:
+        raise internal_error(exc) from None
 
 
 _DATA_NOTE = (
@@ -262,8 +287,18 @@ class BearerGuard:
         # The FastAPI app (scope["app"] here) holds the engines; FastMCP's
         # inner app replaces scope["app"] before the tools run.
         setattr(request.state, READER_ENGINE_STATE, request.app.state.databases.mcp_reader)
+        setattr(request.state, REDACTOR_STATE, _redactor(request.app))
         scope["user"] = session_principal(user)
         await self.app(scope, receive, send)
+
+
+def _redactor(app) -> Redactor:
+    """The app's redactor, built on first use and kept on ``app.state``."""
+    redactor = getattr(app.state, "mcp_redactor", None)
+    if redactor is None:
+        redactor = Redactor(settings_secret_values(app.state.settings))
+        app.state.mcp_redactor = redactor
+    return redactor
 
 
 def session_principal(user: CurrentUser) -> AuthenticatedUser:

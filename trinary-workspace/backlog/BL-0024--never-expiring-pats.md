@@ -2,10 +2,10 @@
 id: BL-0024
 title: Allow Personal Access Tokens that never expire
 type: idea
-status: open
+status: promoted
 created_at: 2026-12-19T08:05:00Z
 source: Phase 5 wireframe review (human chose backlog + placeholder)
-promoted_to: null
+promoted_to: IP-0006
 ---
 
 # BL-0024: Allow Personal Access Tokens that never expire
@@ -23,6 +23,7 @@ Add a "Never expire" option to token creation. Such a token works until it is re
 ## Discussion
 
 - [2026-12-19] Human: "into backlogs. but build the placeholder first".
+- [2026-12-19] Human chose to include this item in Phase 5a (IP-0006).
 
 ## Open questions
 

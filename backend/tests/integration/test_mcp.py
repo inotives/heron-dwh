@@ -118,6 +118,8 @@ class Mcp:
         """Open an MCP session with raw JSON-RPC; return its ``mcp-session-id``."""
         response = await self.initialize(bearer(token))
         assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"  # IP-0006, BL-0016
+        assert response.headers["x-request-id"]
         session_id = response.headers["mcp-session-id"]
         notified = await self.session_request("POST", session_id, token, INITIALIZED)
         assert notified.status_code == 202

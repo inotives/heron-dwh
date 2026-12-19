@@ -61,7 +61,7 @@ from src.core.docker_gateway import (
     ContainerInfo,
     DockerGateway,
 )
-from src.core.redaction import Redactor
+from src.core.redaction import Redactor, settings_secret_values
 from src.sources import CATALOGUE_SOURCES, SourceName
 
 logger = logging.getLogger(__name__)
@@ -1415,15 +1415,4 @@ class Orchestrator:
 
 
 def _secret_values(settings: Settings) -> list[str]:
-    secrets = [
-        settings.app_writer_password,
-        settings.mcp_reader_password,
-        settings.ingest_writer_password,
-        settings.dbt_transformer_password,
-        settings.jwt_secret_key,
-        settings.coingecko_api_key,
-        settings.seed_superadmin_password,
-        settings.seed_data_engineer_password,
-        settings.seed_data_analyst_password,
-    ]
-    return [secret.get_secret_value() for secret in secrets]
+    return settings_secret_values(settings)

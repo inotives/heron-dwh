@@ -2,10 +2,10 @@
 id: BL-0015
 title: Return a generic 500 with a correlation ID and log the redacted detail
 type: bug
-status: open
+status: promoted
 created_at: 2026-12-17T15:00:00Z
 source: IP-0005 T-0005 independent review (Pre-existing); T-0006 build
-promoted_to: null
+promoted_to: IP-0006
 ---
 
 # BL-0015: Return a generic 500 with a correlation ID and log the redacted detail
@@ -39,6 +39,7 @@ after redaction.
   not used for application logs.
 
 ## Discussion
+- [2026-12-19] Human chose to include this item in Phase 5a (IP-0006).
 
 ## Open questions
 

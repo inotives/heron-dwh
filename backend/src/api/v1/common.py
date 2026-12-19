@@ -105,7 +105,7 @@ class TokenResponse(BaseModel):
     name: str
     token_prefix: str
     created_at: datetime
-    expires_at: datetime
+    expires_at: datetime | None = Field(description="None: the token never expires (D22)")
     last_used_at: datetime | None
     revoked_at: datetime | None
 
