@@ -9,6 +9,7 @@ import {
   readAccessToken,
   sessionCookie,
 } from "@/shared/lib/session";
+import { PROXY_BODY_LIMIT, readCappedBody } from "@/shared/lib/request-body";
 
 /**
  * Same-origin proxy for the browser (D20). Forwards only `/api/v1/*` to
@@ -19,13 +20,16 @@ import {
  * moves its fresh JWT into the cookie, so no response body carries the
  * session JWT. Next.js serves HEAD with the GET handler; HEAD is sent to the
  * backend as GET (FastAPI routes accept no HEAD) and answered without a body.
+ * Bodies over PROXY_BODY_LIMIT get 413 before the backend is called. The
+ * backend's correlation ID (X-Request-ID) is passed back to the browser, and
+ * every response is `no-store` (IP-0006).
  */
 
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 // One plain path segment: no dot-segments, slashes, backslashes or encodings.
 const SEGMENT = /^[A-Za-z0-9_~-][A-Za-z0-9._~-]*$/;
 const FORWARDED_REQUEST_HEADERS = ["accept", "content-type"];
-const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control"];
+const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control", "x-request-id"];
 
 function error(status: number, detail: string): NextResponse {
   return NextResponse.json({ detail }, { status, headers: { "Cache-Control": "no-store" } });
@@ -73,13 +77,21 @@ async function handle(
   }
   const isHead = request.method === "HEAD";
   const hasBody = request.method !== "GET" && !isHead;
+  let requestBody: ArrayBuffer | undefined;
+  if (hasBody) {
+    const read = await readCappedBody(request, PROXY_BODY_LIMIT);
+    if (read.kind === "too_large") {
+      return error(413, "request body too large");
+    }
+    requestBody = read.body;
+  }
 
   let upstream: Response;
   try {
     upstream = await backendFetch(url, {
       method: isHead ? "GET" : request.method,
       headers,
-      body: hasBody ? await request.arrayBuffer() : undefined,
+      body: requestBody,
     });
   } catch {
     return error(502, "backend unavailable");
@@ -104,7 +116,7 @@ async function handle(
     return response;
   }
 
-  const responseHeaders = new Headers();
+  const responseHeaders = new Headers({ "Cache-Control": "no-store" });
   for (const name of FORWARDED_RESPONSE_HEADERS) {
     const value = upstream.headers.get(name);
     if (value) {

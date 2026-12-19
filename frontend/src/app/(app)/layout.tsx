@@ -1,5 +1,6 @@
 import { Suspense, type ReactNode } from "react";
 
+import { QueryProvider } from "@/shared/api/query-provider";
 import { AppNav } from "@/shared/components/auth/app-nav";
 
 export default function AppLayout({ children }: Readonly<{ children: ReactNode }>) {
@@ -13,7 +14,9 @@ export default function AppLayout({ children }: Readonly<{ children: ReactNode }
           </Suspense>
         </div>
       </header>
-      <main className="flex-1 p-6">{children}</main>
+      <main className="flex-1 p-6">
+        <QueryProvider>{children}</QueryProvider>
+      </main>
     </div>
   );
 }

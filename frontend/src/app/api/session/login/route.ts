@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
 
+import { LOGIN_BODY_LIMIT, readCappedBody } from "@/shared/lib/request-body";
 import { backendFetch, backendUrl, isSameOrigin, readAccessToken, sessionCookie } from "@/shared/lib/session";
 
 /**
  * Login form handler (D20). Calls the backend login server-side and stores the
  * JWT only in the httpOnly session cookie. The response is a redirect with no
  * body; failures map to fixed error codes and never echo the backend body.
+ * A form over LOGIN_BODY_LIMIT gets 413 (IP-0006, BL-0011).
  */
 
 type LoginError = "invalid" | "locked" | "unavailable";
@@ -25,9 +27,11 @@ function forbidden(): NextResponse {
   return NextResponse.json({ detail: "forbidden" }, { status: 403 });
 }
 
-async function readCredentials(request: Request): Promise<{ email: string; password: string } | null> {
+async function readCredentials(body: ArrayBuffer, contentType: string | null): Promise<{ email: string; password: string } | null> {
   try {
-    const form = await request.formData();
+    const form = await new Response(body, {
+      headers: contentType ? { "Content-Type": contentType } : {},
+    }).formData();
     const email = form.get("email");
     const password = form.get("password");
     if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
@@ -43,7 +47,14 @@ export async function POST(request: Request) {
   if (!isSameOrigin(request)) {
     return forbidden();
   }
-  const credentials = await readCredentials(request);
+  const read = await readCappedBody(request, LOGIN_BODY_LIMIT);
+  if (read.kind === "too_large") {
+    return NextResponse.json(
+      { detail: "request body too large" },
+      { status: 413, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  const credentials = await readCredentials(read.body, request.headers.get("content-type"));
   if (!credentials) {
     return loginFailed("invalid");
   }

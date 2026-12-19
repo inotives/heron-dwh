@@ -623,3 +623,88 @@ def _raw_request(
         )
     finally:
         conn.close()
+
+
+# --- Phase 5a plumbing (IP-0006) ------------------------------------------------------------
+
+
+def test_proxy_passes_correlation_id_and_no_store(frontend: Frontend) -> None:
+    response = frontend.get("/api/v1/auth/me", frontend.session("data_analyst"))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert len(response.headers["x-request-id"]) == 32
+
+
+def test_proxy_body_over_cap_gets_413(frontend: Frontend) -> None:
+    token = frontend.session("data_analyst")
+    oversized = b'{"name": "' + b"x" * (1024 * 1024 + 1) + b'"}'
+    response = frontend.post(
+        "/api/v1/auth/tokens",
+        token,
+        content=oversized,
+        headers={"Origin": frontend.origin, "Content-Type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert response.json() == {"detail": "request body too large"}
+
+
+def test_proxy_body_over_cap_without_length_gets_413(frontend: Frontend) -> None:
+    """A chunked body has no Content-Length; the stream read still stops at the cap."""
+    token = frontend.session("data_analyst")
+
+    def chunks():
+        for _ in range(17):
+            yield b"x" * (64 * 1024)
+
+    response = frontend.post(
+        "/api/v1/auth/tokens",
+        token,
+        content=chunks(),
+        headers={"Origin": frontend.origin, "Content-Type": "application/json"},
+    )
+    assert response.status_code == 413
+
+
+def test_login_body_over_cap_gets_413(frontend: Frontend) -> None:
+    with frontend.client() as client:
+        response = client.post(
+            "/api/session/login",
+            data={"email": "x@example.com", "password": "p" * (17 * 1024)},
+            headers={"Origin": frontend.origin},
+        )
+    assert response.status_code == 413
+    assert set_cookie_count(response) == 0
+
+
+def test_proxy_profile_edit(frontend: Frontend) -> None:
+    account = _create_user(frontend.stack, "data_analyst")
+    token = frontend.session_for(account)
+    response = frontend.request(
+        "PATCH",
+        "/api/v1/auth/me",
+        token,
+        json={"display_name": "Frontend Analyst"},
+        headers={"Origin": frontend.origin},
+    )
+    assert response.status_code == 200
+    assert response.json()["display_name"] == "Frontend Analyst"
+
+
+def test_password_change_keeps_this_session_and_ends_others(frontend: Frontend) -> None:
+    account = _create_user(frontend.stack, "data_analyst")
+    this_browser = frontend.session_for(account)
+    other_browser = frontend.session_for(account)
+    time.sleep(1.1)  # the backend compares whole seconds of iat
+    response = frontend.post(
+        "/api/v1/auth/password",
+        this_browser,
+        json={
+            "current_password": account.password,
+            "new_password": f"test-secret-not-real-{uuid4().hex}",
+        },
+        headers={"Origin": frontend.origin},
+    )
+    assert response.status_code == 200
+    fresh = session_cookie(response)[0]
+    assert frontend.get("/api/v1/auth/me", fresh).status_code == 200
+    assert frontend.get("/api/v1/auth/me", other_browser).status_code == 401
