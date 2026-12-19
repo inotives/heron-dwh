@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary & Core Architectural Tenets
 
-**Heron DWH** is a containerized, multi-source financial data warehouse and analytics platform built on **PostgreSQL 17**, **dbt**, **Python 3.13+ (`uv`)**, **FastAPI**, **FastMCP**, and **Next.js / TypeScript / D3.js**. It ingests market feeds from heterogeneous sources, transforms them through a strict 4-tier warehouse pipeline (`raw` $\rightarrow$ `staging` $\rightarrow$ `intermediate` $\rightarrow$ `mart`), enforces role-based access control at both the application and database layers, and serves unified domain data to a D3.js web workbench and AI agents via the Model Context Protocol (MCP).
+**Heron DWH** is a containerized, multi-source financial data warehouse and analytics platform built on **PostgreSQL 17**, **dbt**, **Python 3.14 (`uv`)**, **FastAPI**, **FastMCP**, and **Next.js / TypeScript / D3.js**. It ingests market feeds from heterogeneous sources, transforms them through a strict 4-tier warehouse pipeline (`raw` $\rightarrow$ `staging` $\rightarrow$ `intermediate` $\rightarrow$ `mart`), enforces role-based access control at both the application and database layers, and serves unified domain data to a D3.js web workbench and AI agents via the Model Context Protocol (MCP).
 
 ### Core Tenets
 
@@ -308,7 +308,7 @@ heron-dwh/
 
 ### 7.2 Backend & Frontend Contracts
 
-* **Backend (`Python 3.13+` / `uv`):** `FastAPI`, `FastMCP`, `SQLAlchemy 2.0 (async)`, `asyncpg`, `Alembic`, `pydantic-settings`, `httpx`, `docker`, `APScheduler`, `dbt-postgres`, `pyjwt` / `pwdlib` (argon2), `yfinance` (best-effort Yahoo connector, D13).
+* **Backend (`Python 3.14` / `uv`):** `FastAPI`, `FastMCP`, `SQLAlchemy 2.0 (async)`, `asyncpg`, `Alembic`, `pydantic-settings`, `httpx`, `docker`, `APScheduler`, `dbt-postgres`, `pyjwt` / `pwdlib` (argon2), `yfinance` (best-effort Yahoo connector, D13).
 * **Frontend (`TypeScript` / `pnpm` / `Next.js`):** `Tailwind CSS`, `Shadcn/UI`, `D3.js`, `@tanstack/react-query`, `openapi-fetch`, `openapi-typescript`. CI validates `schema.d.ts` matches FastAPI's `/openapi.json`.
 
 ---
