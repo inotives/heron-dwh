@@ -4,8 +4,6 @@ import { Suspense } from "react";
 import { HeronMark } from "@/shared/components/shell/heron-mark";
 import { getBackendStatus } from "@/shared/lib/backend-health";
 
-import { HeronArt } from "./heron-art";
-import "./login.css";
 import { PasswordField } from "./password-field";
 
 // Fixed messages only: the page never echoes request data or backend errors.
@@ -60,8 +58,8 @@ export default function LoginPage({ searchParams }: { searchParams: SearchParams
     <div className="grid min-h-screen flex-1 grid-cols-1 md:grid-cols-[minmax(0,7fr)_minmax(360px,5fr)]">
       <div className="hidden items-center justify-center border-r border-[#1f232a] p-12 md:flex">
         <div className="flex flex-col items-center gap-1 text-center">
-          <HeronArt />
-          <span className="mt-1 text-[56px] leading-none font-bold tracking-[-1px]">heron</span>
+          <HeronMark size={200} />
+          <span className="mt-6 text-[56px] leading-none font-bold tracking-[-1px]">heron</span>
           <p className="mt-3.5 max-w-[30ch] text-[19px] leading-[1.45] font-light text-[#b7bec8]">
             Wades through noisy ticks.
             <br />
