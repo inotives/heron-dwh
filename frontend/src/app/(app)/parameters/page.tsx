@@ -3,7 +3,7 @@ import { ComingSoon } from "@/shared/components/shell/coming-soon";
 export default function ParametersPage() {
   return (
     <ComingSoon
-      minimum="data_engineer"
+      href="/parameters"
       title="Parameters"
       summary="Shared settings that loads and builds read."
       phase="5d"

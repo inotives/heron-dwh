@@ -4,7 +4,7 @@ import { ComingSoon } from "@/shared/components/shell/coming-soon";
 export default function AccountPage() {
   return (
     <ComingSoon
-      minimum="data_analyst"
+      href="/account"
       title="Account settings"
       summary="Your profile, password and access tokens."
       phase="5a"

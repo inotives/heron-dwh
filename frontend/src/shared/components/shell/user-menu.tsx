@@ -32,12 +32,12 @@ export function UserMenu({
       <Menu.Trigger
         data-testid="user-menu"
         data-role={role}
-        aria-label={`Account menu for ${email}`}
+        aria-label={`${ROLE_LABELS[role]}: account menu for ${email}`}
         className="flex h-[34px] items-center gap-2 rounded-full border border-input bg-card pr-2.5 pl-1 text-sm text-foreground hover:bg-secondary"
       >
         <span
           aria-hidden="true"
-          className="flex size-[26px] items-center justify-center rounded-full bg-[#3a2b5c] text-xs font-semibold text-[#d3c2fa]"
+          className="flex size-[26px] items-center justify-center rounded-full bg-accent text-xs font-semibold text-accent-foreground"
         >
           {initials(name)}
         </span>
@@ -52,13 +52,19 @@ export function UserMenu({
               <div className="truncate text-xs text-muted-foreground">{email}</div>
             </div>
             <Menu.Separator className="mx-1 my-1 h-px bg-border" />
-            <Menu.Item className={itemClass} render={<Link href="/account" />}>
+            <Menu.LinkItem className={itemClass} render={<Link href="/account" />}>
               <CircleUser size={16} aria-hidden="true" />
               Account settings
-            </Menu.Item>
+            </Menu.LinkItem>
             <Menu.Item
               className={itemClass}
-              render={<button type="submit" form="sign-out-form" />}
+              onClick={() => {
+                // The form sits outside the menu portal; a same-origin POST (D20).
+                const form = document.getElementById("sign-out-form");
+                if (form instanceof HTMLFormElement) {
+                  form.requestSubmit();
+                }
+              }}
             >
               <LogOut size={16} aria-hidden="true" />
               Sign out

@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { cache } from "react";
 
+import { requiredRole } from "./navigation";
 import { type CurrentUser, type Role, SESSION_COOKIE, fetchMe, hasRole } from "./session";
 
 /**
@@ -33,4 +34,13 @@ export async function requireRole(minimum: Role): Promise<CurrentUser> {
     notFound();
   }
   return user;
+}
+
+/**
+ * Page guard keyed by route: the minimum role comes from `navigation.ts`, the
+ * same map `proxy.ts` uses, so a page cannot drift from its gate. Every page
+ * in the app layout calls this (or `requireRole`) before it renders data.
+ */
+export async function requirePage(href: string): Promise<CurrentUser> {
+  return requireRole(requiredRole(href) ?? "data_analyst");
 }

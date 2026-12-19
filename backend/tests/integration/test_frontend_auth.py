@@ -729,3 +729,26 @@ def test_password_change_keeps_this_session_and_ends_others(frontend: Frontend) 
     fresh = session_cookie(response)[0]
     assert frontend.get("/api/v1/auth/me", fresh).status_code == 200
     assert frontend.get("/api/v1/auth/me", other_browser).status_code == 401
+
+
+@pytest.mark.parametrize("path", ["/users/x", "/jobs/x", "/overview/deep/path"])
+def test_nested_higher_role_paths_redirect(frontend: Frontend, path: str) -> None:
+    response = frontend.get(path, frontend.session("data_analyst"))
+    assert response.status_code == 307
+    assert response.headers["location"] == "/markets"
+
+
+@pytest.mark.parametrize("path", ["/users-x", "/accounts", "/marketsx"])
+def test_lookalike_paths_are_not_pages(frontend: Frontend, path: str) -> None:
+    response = frontend.get(path, frontend.session("data_analyst"))
+    assert response.status_code == 404
+
+
+def test_trailing_slash_is_normalized_then_gated(frontend: Frontend) -> None:
+    token = frontend.session("data_analyst")
+    first = frontend.get("/audit/", token)
+    assert first.status_code == 308
+    assert first.headers["location"] == "/audit"
+    second = frontend.get("/audit", token)
+    assert second.status_code == 307
+    assert second.headers["location"] == "/markets"
