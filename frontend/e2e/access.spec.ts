@@ -27,6 +27,12 @@ test.describe("sign-in and role navigation", () => {
     await expect(page).toHaveURL(/\/overview$/);
   });
 
+  test("the tab icon loads without a session", async ({ request }) => {
+    const response = await request.get("/icon.svg", { maxRedirects: 0 });
+    expect(response.status()).toBe(200);
+    expect(response.headers()["content-type"]).toContain("image/svg+xml");
+  });
+
   test("a wrong password shows one generic message", async ({ page }) => {
     const { email } = account("data_analyst");
     await page.goto("/login");

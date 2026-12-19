@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { signIn, watchConsole } from "./support";
+import { account, signIn, watchConsole } from "./support";
 
 test.describe("account settings", () => {
   test("edit the display name", async ({ page }) => {
@@ -64,7 +64,7 @@ test.describe("account settings", () => {
 
     const listed = page.getByTestId("token-row").filter({ hasText: name });
     await listed.getByRole("button", { name: `Revoke ${name}` }).click();
-    await listed.getByRole("button", { name: `Revoke ${name}` }).click();
+    await listed.getByRole("button", { name: `Confirm revoke ${name}` }).click();
     await expect(listed).toHaveAttribute("data-status", "revoked");
     expect((await mcp(token)).status()).toBe(401);
     expect(problems).toEqual([]);
@@ -85,6 +85,33 @@ test.describe("account settings", () => {
       timeZone: "UTC",
     }).format(new Date(Date.now() + 90 * 86_400_000));
     await expect(row).toContainText(expected);
+  });
+
+  test("revoking the token just created hides its value", async ({ page }) => {
+    await signIn(page, "data_analyst");
+    await page.goto("/account/tokens");
+    const name = `e2e-revoke-${Date.now()}`;
+    await page.getByLabel("Name").fill(name);
+    await page.getByRole("button", { name: "Create token" }).click();
+    await expect(page.getByTestId("new-token")).toBeVisible();
+    const row = page.getByTestId("token-row").filter({ hasText: name });
+    await row.getByRole("button", { name: `Revoke ${name}` }).click();
+    await expect(row.getByRole("button", { name: `Confirm revoke ${name}` })).toHaveText("Revoke");
+    await row.getByRole("button", { name: `Confirm revoke ${name}` }).click();
+    await expect(row).toHaveAttribute("data-status", "revoked");
+    await expect(page.getByTestId("new-token")).toHaveCount(0);
+  });
+
+  test("Account settings closes the menu; with no display name the email shows once", async ({ page }) => {
+    await signIn(page, "super_admin");
+    await page.getByTestId("user-menu").click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeVisible();
+    const { email } = account("super_admin");
+    await expect(menu.getByText(email, { exact: true })).toHaveCount(1);
+    await menu.getByRole("menuitem", { name: "Account settings" }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    await expect(page.getByRole("menu")).toHaveCount(0);
   });
 
   test("an unexpected backend error shows its correlation ID", async ({ page }) => {

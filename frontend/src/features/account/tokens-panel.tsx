@@ -64,6 +64,7 @@ export function TokensPanel() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [revokedIds, setRevokedIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const tokens = useQuery({
     queryKey: TOKENS_KEY,
@@ -73,8 +74,9 @@ export function TokensPanel() {
   const revoke = useMutation({
     mutationFn: async (id: string) =>
       unwrap(await api.DELETE("/api/v1/auth/tokens/{token_id}", { params: { path: { token_id: id } } })),
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       setConfirming(null);
+      setRevokedIds((ids) => new Set(ids).add(id));
       return queryClient.invalidateQueries({ queryKey: TOKENS_KEY });
     },
   });
@@ -190,9 +192,10 @@ export function TokensPanel() {
                         type="button"
                         onClick={() => revoke.mutate(token.id)}
                         disabled={revoke.isPending}
+                        aria-label={`Confirm revoke ${token.name}`}
                         className="h-7 rounded-md bg-destructive px-2.5 text-xs font-medium text-background"
                       >
-                        Revoke {token.name}
+                        Revoke
                       </button>
                       <button
                         type="button"
@@ -224,12 +227,18 @@ export function TokensPanel() {
           </p>
         ) : null}
       </section>
-      <CreateToken onCreated={() => queryClient.invalidateQueries({ queryKey: TOKENS_KEY })} />
+      <CreateToken
+        revokedIds={revokedIds}
+        onCreated={() => queryClient.invalidateQueries({ queryKey: TOKENS_KEY })}
+      />
     </div>
   );
 }
 
-function CreateToken({ onCreated }: Readonly<{ onCreated: () => unknown }>) {
+function CreateToken({
+  revokedIds,
+  onCreated,
+}: Readonly<{ revokedIds: ReadonlySet<string>; onCreated: () => unknown }>) {
   const [name, setName] = useState("");
   const [expiry, setExpiry] = useState<(typeof EXPIRY_OPTIONS)[number]["value"]>("90");
   const [copied, setCopied] = useState(false);
@@ -250,7 +259,8 @@ function CreateToken({ onCreated }: Readonly<{ onCreated: () => unknown }>) {
     },
   });
   // The plaintext token lives only in this component's memory and is shown once (D12).
-  const created = create.data;
+  // Revoking that token from the list hides it too.
+  const created = create.data && !revokedIds.has(create.data.id) ? create.data : undefined;
 
   return (
     <section aria-label="Create a token" className={`${panelClass} flex flex-[1_1_340px] flex-col gap-3 px-[18px] py-4 text-[13px]`}>
