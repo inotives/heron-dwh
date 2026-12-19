@@ -286,7 +286,7 @@ def test_login_failure_is_generic(frontend: Frontend, which: str) -> None:
 
     page = frontend.get(response.headers["location"])
     assert page.status_code == 200
-    assert "Invalid credentials." in page.text
+    assert "Email or password is incorrect." in page.text
     assert attempt.email not in page.text
 
 
