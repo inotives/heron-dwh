@@ -149,3 +149,20 @@ async def test_argument_errors_never_echo_input(client, tool, arguments, message
         await client.call_tool(tool, arguments)
     assert str(caught.value) == message
     assert "SECRET" not in str(caught.value) and "12345678" not in str(caught.value)
+
+
+async def test_unexpected_tool_error_is_generic(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+    """BL-0015: the client sees a fixed message; the log line is redacted."""
+    secret = "test-secret-not-real-in-error"
+
+    class Broken:
+        async def list_assets(self, *args, **kwargs):
+            raise RuntimeError(f"password={secret}")
+
+    monkeypatch.setattr(mcp_app, "market_service", lambda: Broken())
+    async with Client(mcp_app.mcp) as client:
+        with pytest.raises(ToolError) as caught:
+            await client.call_tool("list_tracked_assets")
+    assert str(caught.value).startswith("internal error (correlation id ")
+    assert secret not in str(caught.value)
+    assert secret not in caplog.text

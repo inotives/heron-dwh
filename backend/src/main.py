@@ -17,6 +17,7 @@ from src.api.v1.common import require_data_engineer
 from src.core.config import SettingsError, load_settings
 from src.core.coordinator import Coordinator
 from src.core.db import Databases
+from src.core.http_context import RequestContextMiddleware
 from src.core.login_limiter import LoginLimiter
 from src.core.orchestrator import JobStore, Orchestrator
 from src.core.scheduler import JobScheduler
@@ -84,6 +85,8 @@ app.include_router(assets.router)
 app.include_router(jobs.router)
 app.include_router(market.router)
 app.router.routes.append(mcp_route)  # /mcp, behind the Bearer verifier
+# Correlation ID, no-store on authenticated responses, redacted last-resort 500 (BL-0015/16).
+app.add_middleware(RequestContextMiddleware)
 
 
 @app.exception_handler(RequestValidationError)

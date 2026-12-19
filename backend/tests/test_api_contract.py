@@ -74,6 +74,7 @@ def test_expected_routes_exist() -> None:
     assert paths >= {
         ("/api/v1/auth/login", "post"),
         ("/api/v1/auth/me", "get"),
+        ("/api/v1/auth/me", "patch"),
         ("/api/v1/auth/password", "post"),
         ("/api/v1/auth/tokens", "get"),
         ("/api/v1/auth/tokens", "post"),
@@ -93,6 +94,7 @@ def test_expected_routes_exist() -> None:
 def test_credential_management_documents_login_session_403() -> None:
     paths = app.openapi()["paths"]
     for path, method in (
+        ("/api/v1/auth/me", "patch"),
         ("/api/v1/auth/password", "post"),
         ("/api/v1/auth/tokens", "post"),
         ("/api/v1/auth/tokens/{token_id}", "delete"),
@@ -114,6 +116,22 @@ def test_admin_writes_document_login_session_403() -> None:
     # Admin reads accept PATs; no login-session 403 is documented for them.
     for path in ("/api/v1/admin/users", "/api/v1/admin/users/{user_id}/tokens"):
         assert "403" not in paths[path]["get"]["responses"], path
+
+
+def test_token_expiry_may_be_null() -> None:
+    """D22 as amended: ``expires_in_days`` takes null; listed ``expires_at`` may be null."""
+    schemas = app.openapi()["components"]["schemas"]
+    days = schemas["TokenCreateRequest"]["properties"]["expires_in_days"]
+    assert {"type": "null"} in days["anyOf"]
+    assert days["default"] == 90
+    expires = schemas["TokenResponse"]["properties"]["expires_at"]
+    assert {"type": "null"} in expires["anyOf"]
+    assert "expires_at" in schemas["TokenResponse"]["required"]
+
+
+def test_profile_update_takes_display_name_only() -> None:
+    schema = app.openapi()["components"]["schemas"]["ProfileUpdateRequest"]
+    assert set(schema["properties"]) == {"display_name"}
 
 
 @pytest.fixture

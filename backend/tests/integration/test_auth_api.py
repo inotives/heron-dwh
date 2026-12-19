@@ -7,6 +7,7 @@ Passwords and tokens are generated per run and never printed.
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -939,3 +940,111 @@ async def test_concurrent_demotions_keep_one_super_admin(api: Api, only_seed_adm
             "UPDATE auth.users SET is_active = (id = %s), updated_at = now() WHERE id = ANY(%s)",
             (only_seed_admin, [only_seed_admin, other_id]),
         )
+
+
+# --- Phase 5a: profile, never-expiring PATs, response headers (IP-0006) -------
+
+
+async def test_user_edits_own_display_name(api: Api) -> None:
+    _, email, password = await api.create_user()
+    headers = bearer(await api.token(email, password))
+    response = await api.client.patch(
+        "/api/v1/auth/me", json={"display_name": "  Ada Analyst  "}, headers=headers
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert (body["email"], body["display_name"], body["role"]) == (
+        email,
+        "Ada Analyst",
+        "data_analyst",
+    )
+    me = (await api.client.get("/api/v1/auth/me", headers=headers)).json()
+    assert me["display_name"] == "Ada Analyst"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"display_name": ""}, {"display_name": "   "}, {"display_name": "x" * 201}, {}],
+)
+async def test_invalid_display_name_gets_422(api: Api, body: dict) -> None:
+    headers = await api.seed_headers("data_analyst")
+    response = await api.client.patch("/api/v1/auth/me", json=body, headers=headers)
+    assert response.status_code == 422
+
+
+async def test_profile_update_ignores_other_fields(api: Api) -> None:
+    _, email, password = await api.create_user()
+    headers = bearer(await api.token(email, password))
+    response = await api.client.patch(
+        "/api/v1/auth/me",
+        json={"display_name": "Still Analyst", "role": "super_admin", "email": "x@example.com"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert (response.json()["role"], response.json()["email"]) == ("data_analyst", email)
+
+
+async def test_profile_update_needs_login_session(api: Api) -> None:
+    headers = await api.seed_headers("data_analyst")
+    pat = bearer((await api.create_pat(headers))["token"])
+    response = await api.client.patch(
+        "/api/v1/auth/me", json={"display_name": "Via Token"}, headers=pat
+    )
+    assert response.status_code == 403
+
+
+async def test_never_expiring_pat_works_until_revoked(api: Api, caplog) -> None:
+    caplog.set_level(logging.INFO)
+    headers = await api.seed_headers("data_analyst")
+    created = await api.create_pat(headers, expires_in_days=None)
+    assert created["expires_at"] is None
+    pat = bearer(created["token"])
+    assert await api.status(pat) == 200
+    listed = (await api.client.get("/api/v1/auth/tokens", headers=headers)).json()
+    [row] = [t for t in listed if t["id"] == created["id"]]
+    assert row["expires_at"] is None and "token" not in row
+    assert "never expires" in caplog.text
+    assert created["token"] not in caplog.text
+    revoke = await api.client.delete(f"/api/v1/auth/tokens/{created['id']}", headers=headers)
+    assert revoke.status_code == 204
+    assert await api.status(pat) == 401
+    api.sql("DELETE FROM auth.personal_access_tokens WHERE id = %s", (created["id"],))
+
+
+async def test_never_expiring_pat_stops_when_user_is_turned_off(api: Api) -> None:
+    user_id, email, password = await api.create_user()
+    created = await api.create_pat(bearer(await api.token(email, password)), expires_in_days=None)
+    pat = bearer(created["token"])
+    assert await api.status(pat) == 200
+    patch = await api.client.patch(
+        f"/api/v1/admin/users/{user_id}",
+        json={"is_active": False},
+        headers=await api.seed_headers("super_admin"),
+    )
+    assert patch.status_code == 200
+    assert await api.status(pat) == 401
+
+
+async def test_omitted_expiry_still_defaults_to_90_days(api: Api) -> None:
+    headers = await api.seed_headers("data_analyst")
+    created = await api.create_pat(headers)
+    expires = datetime.fromisoformat(created["expires_at"])
+    assert abs(expires - (datetime.now(UTC) + timedelta(days=90))) < timedelta(minutes=1)
+    api.sql("DELETE FROM auth.personal_access_tokens WHERE id = %s", (created["id"],))
+
+
+async def test_authenticated_responses_are_no_store_with_correlation_id(api: Api) -> None:
+    headers = await api.seed_headers("data_analyst")
+    for path, code in (
+        ("/api/v1/auth/me", 200),
+        ("/api/v1/auth/tokens", 200),
+        ("/api/v1/jobs", 403),  # a refusal is not cached either
+    ):
+        response = await api.client.get(path, headers=headers)
+        assert response.status_code == code, path
+        assert response.headers["cache-control"] == "no-store", path
+        assert len(response.headers["x-request-id"]) == 32, path
+    public = await api.client.get("/api/v1/health")
+    assert "cache-control" not in public.headers
+    assert "x-request-id" in public.headers
