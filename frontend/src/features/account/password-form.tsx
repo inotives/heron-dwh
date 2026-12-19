@@ -4,6 +4,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { ApiError, apiError } from "@/shared/api/client";
+import { ErrorReference } from "@/shared/components/error-reference";
 
 import { fieldClass, hintClass, inputClass, panelClass, primaryButtonClass } from "./ui";
 
@@ -114,7 +115,12 @@ export function PasswordForm() {
             {change.isSuccess ? <span className="text-signal">Password changed.</span> : null}
             {localError ? <span className="text-destructive">{localError}</span> : null}
             {change.isError ? (
-              <span className="text-destructive">{messageFor(change.error)}</span>
+              <span className="text-destructive">
+                {messageFor(change.error)}
+                {change.error instanceof ApiError && change.error.status >= 500 ? (
+                  <ErrorReference error={change.error} />
+                ) : null}
+              </span>
             ) : null}
           </span>
         </div>

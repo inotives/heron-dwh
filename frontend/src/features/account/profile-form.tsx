@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import { api, unwrap } from "@/shared/api/client";
+import { ErrorReference } from "@/shared/components/error-reference";
 
 import { fieldClass, hintClass, inputClass, panelClass, primaryButtonClass } from "./ui";
 
@@ -74,7 +75,10 @@ export function ProfileForm({ email, displayName, role }: Readonly<ProfileFormPr
           <span role="status" className="text-[13px]">
             {save.isSuccess ? <span className="text-signal">Profile saved.</span> : null}
             {save.isError ? (
-              <span className="text-destructive">The profile was not saved. Try again.</span>
+              <span className="text-destructive">
+                The profile was not saved. Try again.
+                <ErrorReference error={save.error} />
+              </span>
             ) : null}
           </span>
         </div>

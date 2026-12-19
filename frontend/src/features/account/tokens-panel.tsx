@@ -5,6 +5,7 @@ import { Check, Copy, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { api, unwrap } from "@/shared/api/client";
+import { ErrorReference } from "@/shared/components/error-reference";
 
 import { type Token, type TokenStatus, daysLeft, tokenStatus } from "./token-status";
 import { fieldClass, formatDate, hintClass, inputClass, panelClass, primaryButtonClass } from "./ui";
@@ -153,7 +154,10 @@ export function TokensPanel() {
             ) : null}
             {tokens.isError ? (
               <tr>
-                <td colSpan={6} className="px-3 py-6 text-destructive">Tokens could not be loaded. Reload the page.</td>
+                <td colSpan={6} className="px-3 py-6 text-destructive">
+                  Tokens could not be loaded. Reload the page.
+                  <ErrorReference error={tokens.error} />
+                </td>
               </tr>
             ) : null}
             {tokens.isSuccess && visible.length === 0 ? (
@@ -216,6 +220,7 @@ export function TokensPanel() {
         {revoke.isError ? (
           <p role="alert" className="px-3.5 py-3 text-[13px] text-destructive">
             The token was not revoked. Try again.
+            <ErrorReference error={revoke.error} />
           </p>
         ) : null}
       </section>
@@ -289,7 +294,10 @@ function CreateToken({ onCreated }: Readonly<{ onCreated: () => unknown }>) {
           {create.isPending ? "Creating…" : "Create token"}
         </button>
         {create.isError ? (
-          <p role="alert" className="text-destructive">The token was not created. Try again.</p>
+          <p role="alert" className="text-destructive">
+            The token was not created. Try again.
+            <ErrorReference error={create.error} />
+          </p>
         ) : null}
       </form>
       {created ? (
