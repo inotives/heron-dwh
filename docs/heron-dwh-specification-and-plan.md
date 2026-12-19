@@ -326,7 +326,12 @@ heron-dwh/
 | **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Completed` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | Accepted 2026-12-15 (IP-0003, PR #18) |
 | **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Completed` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | Accepted 2026-12-16 (IP-0004) |
 | **Phase 4** | Unified Domain REST API & FastMCP Agent Server | `Completed` | `mcp_reader` repos, domain REST endpoints, FastMCP tools | Accepted 2026-12-17 (IP-0005) |
-| **Phase 5** | Frontend UI, D3.js Charts, Admin Consoles & CI/CD | `Not Started` | OpenAPI types, D3 charts, Engineering & User Admin UIs, GitHub Actions | — |
+| **Phase 5** | Frontend UI, D3.js Charts, Admin Consoles & CI/CD | `Not Started` | Delivered as sub-phases 5a–5e; complete only after 5e | — |
+| **Phase 5a** | Foundation & Access | `Not Started` | App shell, typed API client, sign-in, account settings, frontend CI | IP-0006 (Draft) |
+| **Phase 5b** | Markets | `Not Started` | Markets overview, D3 candlestick/volume, compare | — |
+| **Phase 5c** | Data Pipeline | `Not Started` | Overview, lineage, model and source pages, Jobs and log viewer | — |
+| **Phase 5d** | Administration | `Not Started` | Users console, per-user tokens, admin placeholders | — |
+| **Phase 5e** | End-to-End & Acceptance | `Not Started` | Playwright cross-role workflow, Phase 5 Exit Criteria | — |
 | **Phase 6** | Trades, Portfolio PnL & OIDC/OAuth SSO *(Future)* | `Deferred` | Trades source, `fct_trades`, `aggr_financial_daily_pnl`, OIDC/OAuth | — |
 
 ---
@@ -434,16 +439,54 @@ heron-dwh/
 ### Phase 5: Frontend UI, D3.js Visualizations, Admin Consoles & CI/CD
 
 * **Goal:** Deliver the typed Next.js + D3.js analytics workbench, Data Engineering & Super Admin consoles, and automated CI checks.
-* **Deliverables:**
-  1. `openapi-typescript` generation (`src/shared/api/schema.d.ts`) + `openapi-fetch` & TanStack Query auth-aware client.
-  2. Analytics UI (`data_analyst`+): Asset explorer and D3.js interactive candlestick, OHLCV, volume, and multi-asset comparison charts (zoom/brush/tooltip).
-  3. Data Engineering UI (`data_engineer`+): Source health badges, manual "Sync Now" triggers, `audit.job_runs` streamed log viewer + dbt model results, and Asset/Mapping Registry CRUD.
-  4. Super Admin UI (`super_admin`): User & role management console.
-  4a. Personal Access Token UI (all roles): create (token shown once), list, and revoke own PATs for MCP clients.
-  5. GitHub Actions CI (`backend-ci.yml`, `frontend-ci.yml`): `ruff`, `pytest`, OpenAPI schema drift check, `eslint`, `tsc`, and `dbt compile` / lint (secret scanning already runs from Phase 0).
-* **Exit Criteria:**
+* **Wireframes:** "Heron workbench wireframes" design canvas, https://claude.ai/artifact/NbcQCowUq25vvXPjtUewz7 (private; ask the owner for access). It is the agreed screen design for every sub-phase. Elements marked "Placeholder · BL-XXXX" are built as UI only, with no backend, and the named backlog item tracks the rest.
+* **Delivery:** five sub-phases, in order. Each sub-phase is one `trinary-agents` IP with its own branch, review and human acceptance. 5b and 5c both depend on 5a and may run in either order. Phase 5 is complete only when 5e is accepted.
+* **Phase Exit Criteria** (verified in 5e):
   * Full browser workflow succeeds end-to-end across roles (`data_engineer` adds/syncs asset $\rightarrow$ inspects streamed logs & dbt results $\rightarrow$ `data_analyst` views updated D3 charts and queries fresh data via MCP).
   * CI passes cleanly on a pull request.
+
+#### Phase 5a: Foundation & Access
+
+* **Deliverables:**
+  1. Next.js app shell: dark theme, icon sidebar with items shown by role, header with the heron logo.
+  2. `openapi-typescript` generation (`src/shared/api/schema.d.ts`) + `openapi-fetch` & TanStack Query auth-aware client.
+  3. Sign-in page (all roles); the login JWT stays in an `httpOnly` cookie and the backend is called server-side (D20); auth errors stay generic.
+  4. Account settings (all roles): Profile (display name, read-only email, change password), Access tokens (create with the token shown once, list with search and status filter, revoke own PATs), Preferences as a placeholder (BL-0026).
+  5. GitHub Actions CI in one `ci.yml`: `ruff`, `pytest`, OpenAPI schema drift check, `eslint`, `tsc`, and `dbt parse` (secret scanning already runs from Phase 0).
+* **Exit Criteria:** each role signs in and sees only its own navigation; a user creates and revokes a PAT; CI passes on a pull request.
+
+#### Phase 5b: Markets
+
+* **Deliverables:**
+  1. Analytics UI (`data_analyst`+): Markets overview and asset explorer.
+  2. D3.js interactive candlestick, OHLCV and volume charts (zoom/brush/tooltip).
+  3. Multi-asset comparison as a Compare tab under Markets, over `GET /api/v1/market/compare`.
+* **Exit Criteria:** a `data_analyst` explores an asset's charts and compares several assets in the browser.
+
+#### Phase 5c: Data Pipeline
+
+* **Deliverables:**
+  1. Overview landing page: pipeline metrics, jobs per day, sources and open issues.
+  2. Data lineage view (source to mart) with a details sidebar; model pages and source pages.
+  3. Jobs (`data_engineer`+): source health, filters, paged `audit.job_runs`, polled log viewer and dbt model results; "Rebuild warehouse" and "Load N days" triggers.
+  4. Asset/Mapping Registry CRUD (`data_engineer`+): add, edit and deactivate tracked assets and their source mappings, and the tracked-asset CSV import reusing the D42 validation.
+  5. Placeholders: data health map and per-build row metrics (BL-0023), data checks (BL-0025), editable schedules (BL-0021), date-range loads (BL-0022), custom sources (BL-0019).
+* **Exit Criteria:** a `data_engineer` triggers a load, follows its logs and dbt results, and sees fresh data in the lineage and model pages.
+
+#### Phase 5d: Administration
+
+* **Deliverables:**
+  1. Super Admin UI (`super_admin`): Users console with search and filters, an add-user drawer, a user details drawer, and confirmation dialogs for password reset, role change and turning an account off or on.
+  2. Per-user tokens: list and revoke one or all.
+  3. Placeholders: reasons and revoke-all in one call (BL-0027), Audit log (BL-0028), Parameters (BL-0020).
+* **Exit Criteria:** a `super_admin` adds a user, changes a role, turns an account off, and revokes another user's tokens in the browser.
+
+#### Phase 5e: End-to-End & Acceptance
+
+* **Deliverables:**
+  1. Playwright browser tests for the cross-role workflow, run locally against the disposable test Compose stack.
+  2. The manual MCP Inspector / Claude Desktop check deferred from Phase 4.
+* **Exit Criteria:** every Phase 5 Exit Criterion above passes with live commands and tests.
 
 ---
 
