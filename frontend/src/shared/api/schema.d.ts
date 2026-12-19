@@ -915,8 +915,11 @@ export interface components {
         };
         /** ProfileUpdateRequest */
         ProfileUpdateRequest: {
-            /** Display Name */
-            display_name: string;
+            /**
+             * Display Name
+             * @description Shown in the header; empty or null clears it and the email is shown
+             */
+            display_name: string | null;
         };
         /**
          * Role

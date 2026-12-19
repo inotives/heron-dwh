@@ -98,7 +98,9 @@ class PasswordChangeRequest(BaseModel):
 
 
 class ProfileUpdateRequest(BaseModel):
-    display_name: Annotated[DisplayName, StringConstraints(min_length=1)]
+    display_name: DisplayName | None = Field(
+        description="Shown in the header; empty or null clears it and the email is shown"
+    )
 
 
 class TokenCreateRequest(BaseModel):
@@ -187,7 +189,7 @@ async def update_me(
                     "UPDATE auth.users SET display_name = :name, updated_at = now()"
                     " WHERE id = :id RETURNING id, email, display_name, role::text AS role"
                 ),
-                {"name": body.display_name, "id": user.id},
+                {"name": body.display_name or None, "id": user.id},
             )
         ).one()
     response.headers.update(NO_STORE)

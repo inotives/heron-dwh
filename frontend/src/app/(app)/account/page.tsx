@@ -1,14 +1,23 @@
-import { ComingSoon } from "@/shared/components/shell/coming-soon";
+import { Suspense } from "react";
 
-// Replaced by the Profile tab in T-0007.
-export default function AccountPage() {
+import { PasswordForm } from "@/features/account/password-form";
+import { ProfileForm } from "@/features/account/profile-form";
+import { requirePage } from "@/shared/lib/current-user";
+
+async function Profile() {
+  const user = await requirePage("/account");
   return (
-    <ComingSoon
-      href="/account"
-      title="Account settings"
-      summary="Your profile, password and access tokens."
-      phase="5a"
-      testId="page-account"
-    />
+    <div data-testid="page-account" className="grid items-start gap-5 lg:grid-cols-2">
+      <ProfileForm email={user.email} displayName={user.displayName} role={user.role} />
+      <PasswordForm />
+    </div>
+  );
+}
+
+export default function AccountProfilePage() {
+  return (
+    <Suspense fallback={null}>
+      <Profile />
+    </Suspense>
   );
 }

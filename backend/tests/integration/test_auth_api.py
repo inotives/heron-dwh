@@ -963,14 +963,23 @@ async def test_user_edits_own_display_name(api: Api) -> None:
     assert me["display_name"] == "Ada Analyst"
 
 
-@pytest.mark.parametrize(
-    "body",
-    [{"display_name": ""}, {"display_name": "   "}, {"display_name": "x" * 201}, {}],
-)
+@pytest.mark.parametrize("body", [{"display_name": "x" * 201}, {"display_name": 5}, {}])
 async def test_invalid_display_name_gets_422(api: Api, body: dict) -> None:
     headers = await api.seed_headers("data_analyst")
     response = await api.client.patch("/api/v1/auth/me", json=body, headers=headers)
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("cleared", ["", "   ", None])
+async def test_empty_display_name_clears_it(api: Api, cleared) -> None:
+    _, email, password = await api.create_user()
+    headers = bearer(await api.token(email, password))
+    await api.client.patch("/api/v1/auth/me", json={"display_name": "Temp"}, headers=headers)
+    response = await api.client.patch(
+        "/api/v1/auth/me", json={"display_name": cleared}, headers=headers
+    )
+    assert response.status_code == 200
+    assert response.json()["display_name"] is None
 
 
 async def test_profile_update_ignores_other_fields(api: Api) -> None:

@@ -752,3 +752,16 @@ def test_trailing_slash_is_normalized_then_gated(frontend: Frontend) -> None:
     second = frontend.get("/audit", token)
     assert second.status_code == 307
     assert second.headers["location"] == "/markets"
+
+
+@pytest.mark.parametrize("role", ROLES)
+@pytest.mark.parametrize("path", ["/account/tokens", "/account/preferences"])
+def test_account_tabs_open_for_every_role(frontend: Frontend, role: str, path: str) -> None:
+    token = frontend.session(role)
+    response = frontend.get(path, token)
+    assert response.status_code == 200
+    testid = f'data-testid="page-{path.strip("/").replace("/", "-")}"'
+    shows_page = testid in response.text
+    assert shows_page
+    leaked = leaks_token(response.text, token)
+    assert not leaked
