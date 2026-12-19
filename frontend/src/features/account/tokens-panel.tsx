@@ -235,6 +235,8 @@ function CreateToken({ onCreated }: Readonly<{ onCreated: () => unknown }>) {
   const [copied, setCopied] = useState(false);
 
   const create = useMutation({
+    // Drop the plaintext token from the mutation cache as soon as the panel unmounts.
+    gcTime: 0,
     mutationFn: async () =>
       unwrap(
         await api.POST("/api/v1/auth/tokens", {

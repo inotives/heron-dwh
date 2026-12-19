@@ -24,14 +24,14 @@ type ProfileFormProps = {
 /** Display name (editable), email and role (read-only). */
 export function ProfileForm({ email, displayName, role }: Readonly<ProfileFormProps>) {
   const router = useRouter();
-  const [name, setName] = useState(displayName ?? "");
+  const [name, setName] = useState(displayName || "");
   const save = useMutation({
     mutationFn: async (value: string) =>
       unwrap(await api.PATCH("/api/v1/auth/me", { body: { display_name: value.trim() || null } })),
     // The header reads the name on the server; refresh it.
     onSuccess: () => router.refresh(),
   });
-  const changed = name.trim() !== (displayName ?? "");
+  const changed = name.trim() !== (displayName || "");
 
   return (
     <section aria-label="Profile" className={`${panelClass} flex flex-col gap-4 p-5`}>

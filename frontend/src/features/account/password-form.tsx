@@ -9,6 +9,7 @@ import { ErrorReference } from "@/shared/components/error-reference";
 import { fieldClass, hintClass, inputClass, panelClass, primaryButtonClass } from "./ui";
 
 const MIN_LENGTH = 12;
+const MAX_LENGTH = 128; // the backend input bound
 
 function messageFor(error: unknown): string {
   if (error instanceof ApiError) {
@@ -16,8 +17,11 @@ function messageFor(error: unknown): string {
       return "Current password is incorrect.";
     }
     if (error.status === 422) {
-      // The backend's password-policy text is fixed and never echoes input.
-      return error.message;
+      // The policy check returns one fixed string; a validation error returns a list,
+      // which apiError turns into a generic text. Show only the fixed string.
+      return error.message.startsWith("request failed")
+        ? "The new password does not meet the password rules."
+        : error.message;
     }
     if (error.status === 429) {
       return "Too many failed attempts. Try again later.";
@@ -65,6 +69,8 @@ export function PasswordForm() {
           change.reset();
           if (next.length < MIN_LENGTH) {
             setLocalError(`Use at least ${MIN_LENGTH} characters.`);
+          } else if (next.length > MAX_LENGTH) {
+            setLocalError(`Use at most ${MAX_LENGTH} characters.`);
           } else if (next !== confirm) {
             setLocalError("The new passwords do not match.");
           } else {
@@ -94,7 +100,9 @@ export function PasswordForm() {
             onChange={(event) => setNext(event.target.value)}
             className={inputClass}
           />
-          <span className={hintClass}>At least {MIN_LENGTH} characters.</span>
+          <span className={hintClass}>
+            {MIN_LENGTH} to {MAX_LENGTH} characters.
+          </span>
         </label>
         <label className={fieldClass}>
           Confirm new password

@@ -8,6 +8,10 @@
  * - super_admin: adds Users and Audit log.
  *
  * Plain data only: `proxy.ts` imports this module.
+ *
+ * Gating is by prefix and a path under no prefix is open to every signed-in
+ * user. Put every new page under the prefix whose role it needs (for example
+ * model and source pages under /lineage/...), or add an entry here.
  */
 import { type Role, hasRole } from "./session";
 

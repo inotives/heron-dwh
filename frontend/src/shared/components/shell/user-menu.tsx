@@ -26,7 +26,7 @@ export function UserMenu({
   displayName,
   role,
 }: Readonly<{ email: string; displayName: string | null; role: Role }>) {
-  const name = displayName ?? email;
+  const name = displayName || email; // an admin-set "" shows the email too
   return (
     <Menu.Root>
       <Menu.Trigger
