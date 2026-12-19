@@ -287,20 +287,18 @@ class BearerGuard:
         # The FastAPI app (scope["app"] here) holds the engines; FastMCP's
         # inner app replaces scope["app"] before the tools run.
         setattr(request.state, READER_ENGINE_STATE, request.app.state.databases.mcp_reader)
-        setattr(request.state, REDACTOR_STATE, _redactor(request.app.state.settings))
+        setattr(request.state, REDACTOR_STATE, _redactor(request.app))
         scope["user"] = session_principal(user)
         await self.app(scope, receive, send)
 
 
-_REDACTORS: dict[int, Redactor] = {}
-
-
-def _redactor(settings) -> Redactor:
-    """One redactor per settings object, built on first use."""
-    key = id(settings)
-    if key not in _REDACTORS:
-        _REDACTORS[key] = Redactor(settings_secret_values(settings))
-    return _REDACTORS[key]
+def _redactor(app) -> Redactor:
+    """The app's redactor, built on first use and kept on ``app.state``."""
+    redactor = getattr(app.state, "mcp_redactor", None)
+    if redactor is None:
+        redactor = Redactor(settings_secret_values(app.state.settings))
+        app.state.mcp_redactor = redactor
+    return redactor
 
 
 def session_principal(user: CurrentUser) -> AuthenticatedUser:

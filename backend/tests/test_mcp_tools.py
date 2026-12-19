@@ -165,4 +165,6 @@ async def test_unexpected_tool_error_is_generic(monkeypatch: pytest.MonkeyPatch,
             await client.call_tool("list_tracked_assets")
     assert str(caught.value).startswith("internal error (correlation id ")
     assert secret not in str(caught.value)
+    assert "unhandled tool error [unknown]" in caplog.text
+    assert "RuntimeError" in caplog.text
     assert secret not in caplog.text

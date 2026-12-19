@@ -114,3 +114,34 @@ async def test_unhandled_error_is_generic_and_logged_redacted(client, caplog) ->
     assert cid in message and "RuntimeError" in message and "/boom" in message
     assert FAKE_SECRET not in message
     assert record.exc_info is None  # no unredacted traceback attached
+
+
+async def test_path_in_error_log_stays_on_one_line(client, caplog) -> None:
+    caplog.set_level(logging.ERROR, logger="heron.errors")
+    await client.get("/boom")
+    [record] = [r for r in caplog.records if r.name == "heron.errors"]
+    assert "'/boom'" in record.getMessage().splitlines()[0]
+
+
+async def test_real_app_turns_unhandled_errors_into_generic_500(caplog) -> None:
+    """Guards the middleware's placement in ``src.main``."""
+    from src.main import app
+
+    async def explode() -> None:
+        raise RuntimeError(f"password={FAKE_SECRET}")
+
+    app.add_api_route("/__it_boom", explode)
+    caplog.set_level(logging.ERROR, logger="heron.errors")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as real:
+            response = await real.get("/__it_boom", headers={CORRELATION_HEADER: "abcdef12-3456"})
+    finally:
+        app.router.routes[:] = [
+            r for r in app.router.routes if getattr(r, "path", "") != "/__it_boom"
+        ]
+    assert response.status_code == 500
+    assert response.json() == {"detail": "internal error", "correlation_id": "abcdef12-3456"}
+    assert "abcdef12-3456" in caplog.text
+    assert FAKE_SECRET not in caplog.text

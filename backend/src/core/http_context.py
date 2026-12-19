@@ -9,7 +9,9 @@
   ``scope["state"]["correlation_id"]`` and in the ``X-Request-ID`` response
   header.
 - A request that carries an ``Authorization`` header gets
-  ``Cache-Control: no-store`` unless the route set its own.
+  ``Cache-Control: no-store`` unless the route set its own. ``/mcp`` always
+  gets ``no-store``: the MCP SDK's ``no-cache, no-transform`` still allows
+  storing.
 - An exception no handler caught becomes ``500 {"detail": "internal error",
   "correlation_id": ...}``. The traceback is logged once, redacted, with the
   same ID, and is not re-raised, so the server never logs it unredacted. If
@@ -74,6 +76,7 @@ class RequestContextMiddleware:
         cid = correlation_id_from(headers.get(CORRELATION_HEADER))
         scope.setdefault("state", {})[CORRELATION_STATE] = cid
         authenticated = "authorization" in headers
+        force_no_store = authenticated and scope.get("path") == "/mcp"
         started = False
 
         async def send_with_headers(message: Message) -> None:
@@ -82,7 +85,7 @@ class RequestContextMiddleware:
                 started = True
                 out = MutableHeaders(scope=message)
                 out[CORRELATION_HEADER] = cid
-                if authenticated and "cache-control" not in out:
+                if force_no_store or (authenticated and "cache-control" not in out):
                     out["Cache-Control"] = "no-store"
             await send(message)
 
@@ -93,7 +96,7 @@ class RequestContextMiddleware:
                 "unhandled error [%s] %s %s\n%s",
                 cid,
                 scope.get("method", ""),
-                scope.get("path", ""),
+                repr(scope.get("path", "")),  # decoded: repr keeps a newline on one line
                 redacted_traceback(exc, self.redactor(scope)),
             )
             if started:
