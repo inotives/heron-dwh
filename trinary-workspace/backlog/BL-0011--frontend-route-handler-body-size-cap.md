@@ -2,10 +2,10 @@
 id: BL-0011
 title: Cap request body size on frontend login and proxy route handlers
 type: idea
-status: open
+status: promoted
 created_at: 2026-12-14T13:16:00Z
 source: IP-0002 T-0006 worker handoff 1 and reviewer handoff 1
-promoted_to: null
+promoted_to: IP-0006
 ---
 
 # BL-0011: Cap request body size on frontend login and proxy route handlers
@@ -21,6 +21,7 @@ The Next.js login route handler and the same-origin `/api/v1/*` proxy read reque
 ## Discussion
 
 - None yet.
+- [2026-12-19] Human chose to include this item in Phase 5a (IP-0006).
 
 ## Open questions
 

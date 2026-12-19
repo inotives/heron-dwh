@@ -2,10 +2,10 @@
 id: BL-0016
 title: Send Cache-Control no-store on authenticated API responses
 type: idea
-status: open
+status: promoted
 created_at: 2026-12-17T15:00:00Z
 source: IP-0005 T-0005 independent review (Pre-existing)
-promoted_to: null
+promoted_to: IP-0006
 ---
 
 # BL-0016: Send Cache-Control no-store on authenticated API responses
@@ -25,6 +25,7 @@ present, so a shared cache could keep an authenticated response.
   carried an `Authorization` header.
 
 ## Discussion
+- [2026-12-19] Human chose to include this item in Phase 5a (IP-0006).
 
 ## Open questions
 

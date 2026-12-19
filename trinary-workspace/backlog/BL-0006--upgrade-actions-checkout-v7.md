@@ -2,10 +2,10 @@
 id: BL-0006
 title: Refresh GitHub Actions pins (checkout v7, SHA pins, pnpm/setup)
 type: idea
-status: open
+status: promoted
 created_at: 2026-12-13T12:24:00Z
 source: T-0007 worker handoff 1
-promoted_to: null
+promoted_to: IP-0006
 ---
 
 # BL-0006: Refresh GitHub Actions pins (checkout v7, SHA pins, pnpm/setup)
@@ -27,6 +27,7 @@ Also from the T-0007 review:
 ## Discussion
 
 - None yet.
+- [2026-12-19] Human chose to include this item in Phase 5a (IP-0006).
 
 ## Open questions
 
