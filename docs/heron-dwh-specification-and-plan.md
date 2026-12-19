@@ -328,8 +328,8 @@ heron-dwh/
 | **Phase 2** | DB Asset Registry, Raw Zone & Ephemeral Worker Engine | `Completed` | `audit.job_runs`, `config` registry, `raw.*`, connectors, `docker-proxy` runner | Accepted 2026-12-15 (IP-0003, PR #18) |
 | **Phase 3** | 4-Tier dbt Warehouse Layering & DAG Chaining | `Completed` | `staging`/`intermediate`/`mart` models, `dbt test`, coalescing DAG trigger | Accepted 2026-12-16 (IP-0004) |
 | **Phase 4** | Unified Domain REST API & FastMCP Agent Server | `Completed` | `mcp_reader` repos, domain REST endpoints, FastMCP tools | Accepted 2026-12-17 (IP-0005) |
-| **Phase 5** | Frontend UI, D3.js Charts, Admin Consoles & CI/CD | `Not Started` | Delivered as sub-phases 5a–5e; complete only after 5e | — |
-| **Phase 5a** | Foundation & Access | `Not Started` | App shell, typed API client, sign-in, account settings, frontend CI | IP-0006 (Draft) |
+| **Phase 5** | Frontend UI, D3.js Charts, Admin Consoles & CI/CD | `In Progress` | Delivered as sub-phases 5a–5e; complete only after 5e | — |
+| **Phase 5a** | Foundation & Access | `Completed` | App shell, typed API client, sign-in, account settings, frontend CI | Accepted 2026-12-19 (IP-0006) |
 | **Phase 5b** | Markets | `Not Started` | Markets overview, D3 candlestick/volume, compare | — |
 | **Phase 5c** | Data Pipeline | `Not Started` | Overview, lineage, model and source pages, Jobs and log viewer | — |
 | **Phase 5d** | Administration | `Not Started` | Users console, per-user tokens, admin placeholders | — |
@@ -458,6 +458,7 @@ heron-dwh/
   6. GitHub Actions CI in one `ci.yml`: `ruff`, `pytest`, OpenAPI schema drift check, `eslint`, `tsc`, and `dbt parse` (secret scanning already runs from Phase 0); every Action pinned by commit SHA.
   7. Playwright browser tests, run from the integration suite against the disposable `heron-test` stack.
 * **Exit Criteria:** each role signs in and sees only its own navigation; a user edits their display name and creates and revokes a PAT; CI passes on a pull request.
+* **Completion note (2026-12-19):** Accepted by the human (IP-0006). The automated Exit Criteria were verified after the final change: the integration suite (882 tests) includes 16 Playwright browser tests against the disposable `heron-test` stack. They cover each role's landing page, navigation and higher-role redirects, a display name edit, and a never-expiring PAT shown once, used on `/mcp`, then revoked (`401`). Unit tests (650), ruff, eslint, `tsc --noEmit`, `pnpm build`, the OpenAPI drift check and gitleaks pass. The human watched the agent walk through the screens as `super_admin` on the development stack; `data_engineer` and `data_analyst` are not seeded there and rely on the browser tests. CI runs on the phase pull request, which was not yet open at acceptance. D22 was amended (optional PAT expiry, migration `0008`), and the project logo (`assets/logo-dark.svg`) replaced the wireframe heron. Follow-ups: BL-0029, BL-0030, BL-0031, BL-0032.
 
 #### Phase 5b: Markets
 
