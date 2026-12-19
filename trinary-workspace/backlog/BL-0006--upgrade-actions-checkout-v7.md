@@ -28,6 +28,7 @@ Also from the T-0007 review:
 
 - None yet.
 - [2026-12-19] Human chose to include this item in Phase 5a (IP-0006).
+- [2026-12-19] IP-0006 T-0004: checkout v7 and SHA pins done; the switch to `pnpm/setup` (renamed inputs) is deferred, `pnpm/action-setup` v6.1.1 stays pinned.
 
 ## Open questions
 

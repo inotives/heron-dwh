@@ -1,27 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { type Role, SESSION_COOKIE, clearedSessionCookie, fetchMe, hasRole } from "@/shared/lib/session";
+import { landingFor, requiredRole } from "@/shared/lib/navigation";
+import { SESSION_COOKIE, clearedSessionCookie, fetchMe, hasRole } from "@/shared/lib/session";
 
 /**
  * Route protection (Next.js 16 `proxy.ts`). Every page except /login needs a
  * session. The role comes from `GET /api/v1/auth/me`, never from the JWT. A
- * backend 401 clears the cookie and redirects to login. Route handlers under
- * /api check the session themselves.
+ * backend 401 clears the cookie and redirects to login. `/` and any page above
+ * the user's role redirect to the role's landing page (navigation.ts). Route
+ * handlers under /api check the session themselves.
  */
-
-const PAGE_ROLES: ReadonlyArray<[prefix: string, minimum: Role]> = [
-  ["/engineering", "data_engineer"],
-  ["/admin", "super_admin"],
-];
-
-function requiredRole(pathname: string): Role | null {
-  for (const [prefix, minimum] of PAGE_ROLES) {
-    if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
-      return minimum;
-    }
-  }
-  return null;
-}
 
 function redirectTo(request: NextRequest, pathname: string): NextResponse {
   const response = NextResponse.redirect(new URL(pathname, request.url), 307);
@@ -53,9 +41,13 @@ export async function proxy(request: NextRequest) {
     });
   }
 
+  const landing = landingFor(result.user.role);
+  if (pathname === "/") {
+    return redirectTo(request, landing);
+  }
   const minimum = requiredRole(pathname);
   if (minimum && !hasRole(result.user.role, minimum)) {
-    return redirectTo(request, "/analytics");
+    return redirectTo(request, landing);
   }
   return NextResponse.next();
 }

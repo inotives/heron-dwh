@@ -33,14 +33,23 @@ EMAIL_PATTERN = "it-frontend-%@example.com"
 ROLES = ("data_analyst", "data_engineer", "super_admin")
 JWT_TTL_SECONDS = 3600  # backend default JWT_TTL_MINUTES=60
 JWT_SHAPE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-PAGES = ("/analytics", "/engineering", "/admin")
-# Page -> roles that reach it; everyone else is redirected to /analytics.
+ENGINEERS = {"data_engineer", "super_admin"}
+# Page -> roles that reach it (IP-0006 D-ac, D-ad); everyone else is redirected
+# to their landing page.
 PAGE_ACCESS = {
-    "/analytics": set(ROLES),
-    "/engineering": {"data_engineer", "super_admin"},
-    "/admin": {"super_admin"},
+    "/overview": ENGINEERS,
+    "/lineage": ENGINEERS,
+    "/markets": set(ROLES),
+    "/jobs": ENGINEERS,
+    "/custom-sources": ENGINEERS,
+    "/parameters": ENGINEERS,
+    "/users": {"super_admin"},
+    "/audit": {"super_admin"},
+    "/account": set(ROLES),
 }
-NAV_LINKS = {"/analytics": "Analytics", "/engineering": "Engineering", "/admin": "Admin"}
+PAGES = tuple(PAGE_ACCESS)
+NAV_LINKS = set(PAGE_ACCESS)
+LANDING = {"data_analyst": "/markets", "data_engineer": "/overview", "super_admin": "/overview"}
 
 
 class Token(str):
@@ -245,7 +254,7 @@ def test_login_page_is_public_and_keeps_the_status_line(frontend: Frontend) -> N
 def test_login_sets_httponly_secure_lax_cookie_and_no_token_in_body(frontend: Frontend) -> None:
     response = frontend.login(frontend.accounts["data_analyst"])
     assert response.status_code == 303
-    assert response.headers["location"] == "/analytics"
+    assert response.headers["location"] == "/"  # proxy.ts sends "/" to the landing page
     assert response.headers["cache-control"] == "no-store"
     token, attributes = session_cookie(response)
     is_jwt = JWT_SHAPE.fullmatch(token) is not None
@@ -382,21 +391,32 @@ def test_proxy_mutation_without_same_origin_gets_403(
 # --- Route protection and role gating -----------------------------------------------------
 
 
-@pytest.mark.parametrize("path", [*PAGES, "/engineering/anything", "/mcp"])
+@pytest.mark.parametrize("path", [*PAGES, "/jobs/anything", "/", "/mcp"])
 def test_unauthenticated_page_redirects_to_login(frontend: Frontend, path: str) -> None:
     response = frontend.get(path)
     assert response.status_code == 307
     assert response.headers["location"] == "/login"
 
 
-def test_home_redirects_to_analytics(frontend: Frontend) -> None:
-    response = frontend.get("/")
-    assert response.status_code in (307, 308)
-    assert response.headers["location"] == "/analytics"
+@pytest.mark.parametrize("role", ROLES)
+def test_home_redirects_to_the_role_landing_page(frontend: Frontend, role: str) -> None:
+    response = frontend.get("/", frontend.session(role))
+    assert response.status_code == 307
+    assert response.headers["location"] == LANDING[role]
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_login_then_home_lands_on_role_page(frontend: Frontend, role: str) -> None:
+    token = frontend.session(role)
+    landing = frontend.get("/", token).headers["location"]
+    response = frontend.get(landing, token)
+    assert response.status_code == 200
+    shows_landing = f'data-testid="page-{landing.strip("/")}"' in response.text
+    assert shows_landing
 
 
 def test_invalid_session_clears_cookie_and_redirects(frontend: Frontend) -> None:
-    response = frontend.get("/analytics", Token("not-a-valid-jwt"))
+    response = frontend.get("/markets", Token("not-a-valid-jwt"))
     assert response.status_code == 307
     assert response.headers["location"] == "/login"
     value, attributes = session_cookie(response)
@@ -413,7 +433,8 @@ def test_role_gating(frontend: Frontend, role: str, page: str) -> None:
     testid = f'data-testid="page-{page.strip("/")}"'
     if role in PAGE_ACCESS[page]:
         assert response.status_code == 200
-        shows_page = has_all(response.text, testid, frontend.accounts[role].email, f">{role}<")
+        email = frontend.accounts[role].email
+        shows_page = has_all(response.text, testid, email, f'data-role="{role}"')
         assert shows_page
         shown = {href for href in NAV_LINKS if f'href="{href}"' in response.text}
         assert shown == {href for href, roles in PAGE_ACCESS.items() if role in roles}
@@ -421,7 +442,7 @@ def test_role_gating(frontend: Frontend, role: str, page: str) -> None:
         assert not leaked
     else:
         assert response.status_code == 307
-        assert response.headers["location"] == "/analytics"
+        assert response.headers["location"] == LANDING[role]
         shows_page = testid in response.text
         assert not shows_page
 
@@ -429,7 +450,7 @@ def test_role_gating(frontend: Frontend, role: str, page: str) -> None:
 def test_role_comes_from_me_not_from_the_jwt(frontend: Frontend) -> None:
     account = _create_user(frontend.stack, "super_admin")
     token = frontend.session_for(account)
-    before = frontend.get("/admin", token).status_code
+    before = frontend.get("/users", token).status_code
     assert before == 200
     with frontend.stack.connect("app_writer", autocommit=True) as conn:
         conn.execute(
@@ -437,10 +458,10 @@ def test_role_comes_from_me_not_from_the_jwt(frontend: Frontend) -> None:
             (account.email,),
         )
     # Same cookie, same JWT: the new role from /api/v1/auth/me decides.
-    response = frontend.get("/admin", token)
+    response = frontend.get("/users", token)
     assert response.status_code == 307
-    assert response.headers["location"] == "/analytics"
-    shows_page = 'data-testid="page-admin"' in response.text
+    assert response.headers["location"] == "/markets"
+    shows_page = 'data-testid="page-users"' in response.text
     assert not shows_page
 
 

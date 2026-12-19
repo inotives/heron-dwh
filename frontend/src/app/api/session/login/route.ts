@@ -88,7 +88,8 @@ export async function POST(request: Request) {
   if (!session) {
     return loginFailed("unavailable");
   }
-  const redirect = seeOther("/analytics");
+  // proxy.ts sends "/" on to the role's landing page.
+  const redirect = seeOther("/");
   redirect.cookies.set(sessionCookie(session.token, session.maxAge));
   return redirect;
 }
